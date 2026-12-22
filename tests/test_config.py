@@ -1,0 +1,92 @@
+from typing import Any
+
+import pytest
+from reporting.workflow_plugins import WorkflowConfigError, WorkflowInputContext
+
+from seizu_trivy_worker_plugin import config, settings
+
+_SETTINGS = (
+    "TRIVY_TASK_QUEUE",
+    "TRIVY_SCAN_TIMEOUT_SECONDS",
+    "TRIVY_QUEUE_WAIT_SECONDS",
+    "TRIVY_SCAN_RETRY_ATTEMPTS",
+    "TRIVY_PARALLEL_SCANS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _context(rows: list[dict[str, Any]], **action_config: Any) -> WorkflowInputContext:
+    return WorkflowInputContext(
+        scheduled_query_id="sq-1",
+        creator_user_id="u-1",
+        rows=rows,
+        chat_timeout_seconds=60,
+        action_config=action_config,
+    )
+
+
+def test_images_are_scanned_once_in_row_order() -> None:
+    images = ["ghcr.io/acme/b:1", " ghcr.io/acme/a:1 ", "ghcr.io/acme/b:1"]
+    built = config.build_input(_context([{"image": image, "other": 1} for image in images]))
+    assert built.images == ["ghcr.io/acme/b:1", "ghcr.io/acme/a:1"]
+    assert built.scheduled_query_id == "sq-1"
+
+
+@pytest.mark.parametrize("row", [{}, {"image": None}, {"image": ""}, {"image": "  "}, {"image": ["a"]}])
+def test_a_row_without_an_image_is_named(row: dict[str, Any]) -> None:
+    with pytest.raises(WorkflowConfigError, match="row 2 has no 'image'"):
+        config.build_input(_context([{"image": "ghcr.io/acme/a:1"}, row]))
+
+
+def test_no_usable_rows_is_an_error_rather_than_an_empty_scan() -> None:
+    # Seizu drops rows that lack the attribute it was told to read.
+    with pytest.raises(WorkflowConfigError, match="no rows to scan"):
+        config.build_input(_context([]))
+
+
+def test_settings_reach_the_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in zip(_SETTINGS, ("scans", "60", "70", "3", "4"), strict=True):
+        monkeypatch.setenv(name, value)
+    built = config.build_input(_context([{"image": "ghcr.io/acme/a:1"}]))
+    assert (
+        built.activity_task_queue,
+        built.scan_timeout_seconds,
+        built.queue_wait_seconds,
+        built.retry_attempts,
+        built.parallel_scans,
+    ) == ("scans", 60, 70, 3, 4)
+
+
+def test_the_activitys_timeout_overrides_the_setting() -> None:
+    built = config.build_input(_context([{"image": "ghcr.io/acme/a:1"}], timeout_minutes=2))
+    assert built.scan_timeout_seconds == 120
+
+
+@pytest.mark.parametrize("value", ["5", True, 0, 1441])
+def test_an_invalid_timeout_is_refused_on_save_and_on_run(value: Any) -> None:
+    assert config.validate_config({"timeout_minutes": value})
+    with pytest.raises(WorkflowConfigError):
+        config.build_input(_context([{"image": "ghcr.io/acme/a:1"}], timeout_minutes=value))
+
+
+def test_the_form_offers_no_registry_credential_or_location() -> None:
+    assert [field.name for field in config.config_fields()] == ["timeout_minutes"]
+
+
+@pytest.mark.parametrize("name", _SETTINGS[1:])
+@pytest.mark.parametrize("value", ["0", "-1", "ten"])
+def test_an_invalid_setting_stops_startup(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        settings.validate()
+
+
+def test_the_forms_default_timeout_is_one_it_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRIVY_SCAN_TIMEOUT_SECONDS", str(25 * 60 * 60))
+    (field,) = config.config_fields()
+    assert config.validate_config({"timeout_minutes": field.default}) is None

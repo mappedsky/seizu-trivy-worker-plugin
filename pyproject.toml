@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "seizu-trivy-worker-plugin"
+version = "0.1.0"
+description = "Seizu workflow plugin that scans container images with Trivy on a separate worker"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+# Seizu itself is deliberately not listed: its image runs from source, with no
+# installed distribution to satisfy it. Seizu checks the plugin's `api_version`.
+dependencies = [
+    "temporalio>=1.9.0",
+]
+
+[project.urls]
+Repository = "https://github.com/mappedsky/seizu-trivy-worker-plugin"
+
+[project.entry-points."seizu.workflow_plugins"]
+trivy = "seizu_trivy_worker_plugin.plugin:PLUGIN"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pre-commit",
+    # Imported by Seizu's plugin API, which the tests read as source.
+    "pydantic>=2.13.0",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-timeout",
+    "ruff",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+# Resolve only to releases at least a week old. To take an urgent fix sooner,
+# exempt that one package with
+# `exclude-newer-package = { <name> = "<RFC 3339 timestamp>" }`.
+exclude-newer = "7 days"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "README.md", "LICENSE"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/seizu_trivy_worker_plugin"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = [".seizu"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "BLE", "A", "N"]
+ignore = ["E203", "E701"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["seizu_trivy_worker_plugin"]
+known-third-party = ["reporting"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests"]
+# .seizu holds `reporting.workflow_plugins`, the API this plugin is written
+# against (scripts/fetch-seizu.sh).
+mypy_path = ["src", "tests", ".seizu"]
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = ["reporting.*", "seizu_schema.*"]
+ignore_errors = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = [".seizu"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+timeout = 60
+addopts = "--strict-markers"

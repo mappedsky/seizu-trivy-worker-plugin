@@ -1,0 +1,57 @@
+import importlib.metadata
+import subprocess
+import sys
+
+import pytest
+from pydantic import TypeAdapter
+from reporting.temporal_workflows import plugin_loader
+from temporalio.workflow import _Definition
+
+from seizu_trivy_worker_plugin import payloads
+from seizu_trivy_worker_plugin.plugin import PLUGIN
+
+
+def definition_name(workflow: type) -> str | None:
+    definition = _Definition.from_class(workflow)
+    return definition.name if definition is not None else None
+
+
+def test_seizu_loads_the_installed_plugin() -> None:
+    plugin_loader.workflow_plugins.cache_clear()
+    try:
+        assert plugin_loader.workflow_plugins() == (PLUGIN,)
+        names = [definition_name(workflow) for workflow in plugin_loader.plugin_temporal_workflows()]
+    finally:
+        plugin_loader.workflow_plugins.cache_clear()
+    # Durable: running scans and stored workflows refer to it.
+    assert names == ["trivy_image_scan"]
+
+
+def test_durable_names() -> None:
+    assert payloads.SCAN_IMAGE_ACTIVITY == "scan_container_image"
+    assert payloads.TrivyScanInput(scheduled_query_id="").activity_task_queue == "seizu-trivy"
+
+
+def test_the_spec_takes_rows_and_describes_its_output() -> None:
+    (spec,) = PLUGIN.workflows
+    assert spec.name == "trivy_image_scan"
+    assert spec.requires_rows is True
+    assert TypeAdapter(spec.output_type).json_schema()["type"] == "object"
+
+
+@pytest.mark.parametrize("status", ["completed", "completed_with_errors"])
+def test_a_partial_failure_is_reported_as_one(status: str) -> None:
+    (spec,) = PLUGIN.workflows
+    assert spec.summary_status(payloads.TrivyScanResult(status=status)) == status
+
+
+@pytest.mark.parametrize("module", ["payloads", "workflows"])
+def test_shared_and_workflow_modules_do_not_import_seizu(module: str) -> None:
+    """The worker image has no Seizu, and Temporal's sandbox must not load it."""
+    code = f"import sys, seizu_trivy_worker_plugin.{module}; sys.exit('reporting' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0  # noqa: S603
+
+
+def test_the_package_does_not_require_seizu() -> None:
+    requires = importlib.metadata.requires("seizu-trivy-worker-plugin") or []
+    assert not [name for name in requires if name.startswith("seizu")]

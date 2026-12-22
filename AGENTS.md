@@ -33,6 +33,9 @@ mypy read.
   the activity `scan_container_image` and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
+- **A running scan is replayed by the code that replaces this one.** Once a version is
+  released, put any change to what a workflow schedules, its order or its child workflow ids
+  behind `workflow.patched`. Changes before `0.1.0` needed none.
 - **No limit on the number of images.** Every image is accounted for in its batch and in
   the totals; only the list in the result may be cut, to fit a payload. The scan keeps
   nothing else for each finished image, and continues as a new run between batches when

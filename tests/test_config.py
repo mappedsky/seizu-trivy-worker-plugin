@@ -90,10 +90,3 @@ def test_the_forms_default_timeout_is_one_it_accepts(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("TRIVY_SCAN_TIMEOUT_SECONDS", str(25 * 60 * 60))
     (field,) = config.config_fields()
     assert config.validate_config({"timeout_minutes": field.default}) is None
-
-
-def test_more_images_than_a_result_can_hold_are_refused_before_scanning() -> None:
-    rows = [{"image": f"ghcr.io/acme/app:{number}"} for number in range(config.MAX_IMAGES + 1)]
-    assert len(config.build_input(_context(rows[:-1])).images) == config.MAX_IMAGES
-    with pytest.raises(WorkflowConfigError, match="at most 1000"):
-        config.build_input(_context(rows))

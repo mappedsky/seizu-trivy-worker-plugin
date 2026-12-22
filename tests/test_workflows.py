@@ -1,6 +1,8 @@
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict
 from typing import Any
 
 import pytest
@@ -10,6 +12,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from seizu_trivy_worker_plugin import workflows
 from seizu_trivy_worker_plugin.payloads import (
     IMAGE_REFUSED,
     REPORT_NOT_SAVED,
@@ -21,7 +24,7 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyScanInput,
     TrivyScanResult,
 )
-from seizu_trivy_worker_plugin.workflows import TrivyImageScanWorkflow
+from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow, summarize
 
 
 @pytest.fixture
@@ -39,11 +42,11 @@ async def _scan(
         scheduled_query_id="sq-1",
         images=images,
         activity_task_queue=scan_queue,
-        **{"queue_wait_seconds": 30, **options},
+        **{"queue_wait_seconds": 30, "retry_wait_seconds": 0, **options},
     )
 
     async def run() -> TrivyScanResult:
-        async with Worker(env.client, task_queue=queue, workflows=[TrivyImageScanWorkflow]):
+        async with Worker(env.client, task_queue=queue, workflows=WORKFLOWS):
             return await env.client.execute_workflow(
                 TrivyImageScanWorkflow.run, workflow_input, id=str(uuid.uuid4()), task_queue=queue
             )
@@ -66,10 +69,10 @@ async def test_a_failed_image_does_not_stop_the_others(env: WorkflowEnvironment)
             raise ApplicationError("what failed" + "x" * 5000 + "the reason", type=SCAN_FAILED)
         return TrivyImageScanResult(image=scan.image, status="completed", vulnerabilities={"HIGH": 2})
 
-    result = await _scan(env, ["refused", "broken", "good"], scanner)
+    result = await _scan(env, ["good", "refused", "broken"], scanner, retry_attempts=2)
     assert result.status == "completed_with_errors"
     assert [(image.image, image.status) for image in result.images] == [
-        ("refused", "failed"),
+        ("refused", "refused"),
         ("broken", "failed"),
         ("good", "completed"),
     ]
@@ -78,8 +81,58 @@ async def test_a_failed_image_does_not_stop_the_others(env: WorkflowEnvironment)
     assert len(long_error) < 510
     assert long_error.startswith("what failed") and long_error.endswith("the reason")
     assert result.images[2].vulnerabilities == {"HIGH": 2}
-    # Only the failure that could be temporary is tried again.
-    assert attempts == ["refused", "broken", "broken", "good"]
+    assert (result.images_total, result.images_completed, result.images_failed, result.images_refused) == (3, 1, 1, 1)
+    assert result.images_omitted == 0
+    # Only the failure that could be temporary is tried again, after the others.
+    assert attempts == ["good", "refused", "broken", "broken"]
+
+
+async def test_an_image_that_works_on_a_later_attempt_is_completed(env: WorkflowEnvironment) -> None:
+    attempts: list[str] = []
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        attempts.append(scan.image)
+        if scan.image == "limited" and attempts.count("limited") < 3:
+            raise ApplicationError("429 Too Many Requests", type=SCAN_FAILED)
+        return TrivyImageScanResult(image=scan.image, status="completed", vulnerabilities={"LOW": 1})
+
+    result = await _scan(env, ["limited", "good"], scanner)
+    assert attempts == ["limited", "good", "limited", "limited"]
+    assert (result.status, result.images_completed, result.vulnerabilities) == ("completed", 2, {"LOW": 2})
+
+
+async def test_every_image_of_every_batch_is_scanned(env: WorkflowEnvironment) -> None:
+    scanned: list[str] = []
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        scanned.append(scan.image)
+        if scan.image == "7" and scanned.count("7") == 1:
+            raise ApplicationError("once", type=SCAN_FAILED)
+        return TrivyImageScanResult(image=scan.image, status="completed")
+
+    # Three batches, the last one short.
+    images = [str(number) for number in range(workflows.BATCH_SIZE * 2 + 50)]
+    result = await _scan(env, images, scanner, parallel_scans=20)
+    assert sorted(scanned) == sorted([*images, "7"])
+    assert (result.status, result.images_total, result.images_completed) == ("completed", len(images), len(images))
+    assert {image.image for image in result.images} == set(images)
+
+
+def test_a_result_too_large_for_a_payload_keeps_failures_and_totals() -> None:
+    name = "registry.example.com/" + "a" * 150
+    results = [
+        TrivyImageScanResult(image=f"{name}:{number}", status="completed", vulnerabilities={"HIGH": 1})
+        for number in range(10_000)
+    ]
+    results.append(TrivyImageScanResult(image="last", status="failed", error="…" * 500))
+    summary = summarize(results)
+    assert summary.images[0].image == "last"
+    assert (summary.images_total, summary.images_completed, summary.images_failed) == (10_001, 10_000, 1)
+    assert summary.vulnerabilities == {"HIGH": 10_000}
+    assert summary.images_omitted == 10_001 - len(summary.images) > 0
+    assert 700_000 < len(json.dumps(asdict(summary))) < 800_000
 
 
 async def test_parallel_scans_are_limited_and_results_keep_their_order(env: WorkflowEnvironment) -> None:

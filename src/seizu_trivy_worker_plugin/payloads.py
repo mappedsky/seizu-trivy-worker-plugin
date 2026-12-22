@@ -22,6 +22,13 @@ SCAN_FAILED = "TrivyScanFailed"
 REPORT_NOT_SAVED = "TrivyReportNotSaved"
 # Raised by the workflow when no worker picks a scan up.
 WORKER_UNAVAILABLE = "TrivyWorkerUnavailable"
+# Raised by the workflow when an image has no result, which would be a bug.
+SCAN_INCOMPLETE = "TrivyScanIncomplete"
+
+# TrivyImageScanResult.status values.
+IMAGE_COMPLETED = "completed"
+IMAGE_FAILED = "failed"
+IMAGE_NOT_ALLOWED = "refused"
 
 # TrivyScanResult.status values.
 STATUS_COMPLETED = "completed"
@@ -39,7 +46,10 @@ class TrivyScanInput:
     # How long an attempt may wait for a worker to pick it up.
     queue_wait_seconds: int = 1800
     heartbeat_timeout_seconds: int = 120
-    retry_attempts: int = 2
+    # Attempts for one image. Each comes after every other image has had its turn.
+    retry_attempts: int = 3
+    # The wait before the second attempts; it grows for later ones.
+    retry_wait_seconds: int = 30
     # Scans given to workers at once.
     parallel_scans: int = 1
 
@@ -55,7 +65,7 @@ class TrivyImageScanInput:
 @dataclass
 class TrivyImageScanResult:
     image: str
-    status: str  # completed | failed
+    status: str  # completed | failed | refused
     # The image's digest, as the registry resolved it.
     digest: str = ""
     # Where the report is, relative to the worker's results location.
@@ -68,6 +78,21 @@ class TrivyImageScanResult:
 
 
 @dataclass
+class TrivyScanBatchResult:
+    """One result for every image of a batch, in their order."""
+
+    images: list[TrivyImageScanResult] = field(default_factory=list)
+
+
+@dataclass
 class TrivyScanResult:
+    # Failed and refused images, then completed ones, as many as fit in one payload.
     images: list[TrivyImageScanResult] = field(default_factory=list)
     status: str = STATUS_COMPLETED
+    # These count every image, listed above or not.
+    images_total: int = 0
+    images_completed: int = 0
+    images_failed: int = 0
+    images_refused: int = 0
+    images_omitted: int = 0
+    vulnerabilities: dict[str, int] = field(default_factory=dict)

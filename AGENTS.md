@@ -13,7 +13,7 @@ Under `src/seizu_trivy_worker_plugin/`:
 | `payloads.py` | Seizu and the worker | Workflow and activity payloads |
 | `plugin.py` | Seizu | The `WorkflowPlugin` it loads |
 | `config.py`, `settings.py` | Seizu | The form, save-time checks, workflow input, and settings |
-| `workflows.py` | Seizu's Temporal worker | The Temporal workflow |
+| `workflows.py` | Seizu's Temporal worker | The Temporal workflows: the scan, and one batch of it |
 
 `SEIZU_REF` is the Seizu commit whose `reporting.workflow_plugins` the tests and
 mypy read.
@@ -29,10 +29,12 @@ mypy read.
 - **`payloads.py` uses the standard library only** and imports nothing from Seizu.
 - **This package does not know Trivy's version.** The worker builds the command, so
   Trivy is upgraded there alone.
-- **Durable names.** The workflow type `trivy_image_scan`, the activity
-  `scan_container_image` and payload fields appear in running workflows and stored
+- **Durable names.** The workflow types `trivy_image_scan` and `trivy_image_scan_batch`,
+  the activity `scan_container_image` and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
+- **No limit on the number of images.** Every image is accounted for in its batch and in
+  the totals; only the list in the result may be cut, to fit a payload.
 - **`workflows.py` runs in Temporal's sandbox:** deterministic, no I/O, no
   `reporting` import. `__init__.py` imports nothing.
 - **Import only `reporting.workflow_plugins` from Seizu**, and never list `seizu`

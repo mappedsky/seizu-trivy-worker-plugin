@@ -33,7 +33,7 @@ def queue_wait_seconds() -> int:
 
 def retry_attempts() -> int:
     """Attempts for one image. A refused image is never retried."""
-    return _positive_int("TRIVY_SCAN_RETRY_ATTEMPTS", 2)
+    return _positive_int("TRIVY_SCAN_RETRY_ATTEMPTS", 3)
 
 
 def parallel_scans() -> int:

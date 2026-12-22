@@ -23,8 +23,8 @@ def test_seizu_loads_the_installed_plugin() -> None:
         names = [definition_name(workflow) for workflow in plugin_loader.plugin_temporal_workflows()]
     finally:
         plugin_loader.workflow_plugins.cache_clear()
-    # Durable: running scans and stored workflows refer to it.
-    assert names == ["trivy_image_scan"]
+    # Durable: running scans and stored workflows refer to them.
+    assert names == ["trivy_image_scan", "trivy_image_scan_batch"]
 
 
 def test_durable_names() -> None:

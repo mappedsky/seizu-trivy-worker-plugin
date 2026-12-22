@@ -15,9 +15,9 @@ def _summary(value: payloads.TrivyScanResult) -> str:
 
 
 def _temporal_workflows() -> list[type]:
-    from seizu_trivy_worker_plugin.workflows import TrivyImageScanWorkflow
+    from seizu_trivy_worker_plugin.workflows import WORKFLOWS
 
-    return [TrivyImageScanWorkflow]
+    return WORKFLOWS
 
 
 settings.validate()

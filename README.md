@@ -31,7 +31,7 @@ RETURN DISTINCT {image: tag.repo_uri + '@' + image.digest} AS details
   image, and Trivy scans only the `linux/amd64` one.
 - Seizu passes at most `TEMPORAL_WORKFLOW_MAX_RESULT_ROWS` rows to the activity (200 by
   default) and at most `WORKFLOW_QUERY_MAX_ROWS` from the query. Raise both for more
-  images.
+  images, up to 1000 in one scan. Split more than that between workflows.
 - An image named by several rows is scanned once.
 - A failed or refused image is recorded and the others continue. If no worker answers,
   or the worker cannot save reports, the whole scan fails with the reason.

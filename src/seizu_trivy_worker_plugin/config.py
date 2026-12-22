@@ -14,6 +14,8 @@ from seizu_trivy_worker_plugin.payloads import TrivyScanInput
 
 IMAGE_COLUMN = "image"
 _MAX_TIMEOUT_MINUTES = 24 * 60
+# The result has an entry for every image, and Temporal refuses a payload over 2 MB.
+MAX_IMAGES = 1000
 
 
 def config_fields() -> list[ActionConfigFieldDef]:
@@ -23,7 +25,7 @@ def config_fields() -> list[ActionConfigFieldDef]:
             label="Per-image timeout (minutes)",
             type="number",
             required=False,
-            default=max(1, settings.scan_timeout_seconds() // 60),
+            default=min(max(1, settings.scan_timeout_seconds() // 60), _MAX_TIMEOUT_MINUTES),
             minimum=1,
             maximum=_MAX_TIMEOUT_MINUTES,
             description="Maximum time to download and scan one image.",
@@ -66,6 +68,11 @@ def build_input(context: WorkflowInputContext) -> TrivyScanInput:
         raise WorkflowConfigError(
             "The input has no rows to scan. Each row, or its 'details' value unless the activity reads another"
             f" one, must be a map with an '{IMAGE_COLUMN}'"
+        )
+    if len(images) > MAX_IMAGES:
+        raise WorkflowConfigError(
+            f"The input names {len(images)} images, and one scan takes at most {MAX_IMAGES}."
+            " Split them between workflows"
         )
     return TrivyScanInput(
         scheduled_query_id=context.scheduled_query_id,

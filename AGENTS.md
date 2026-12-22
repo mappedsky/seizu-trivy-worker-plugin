@@ -34,7 +34,9 @@ mypy read.
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
 - **No limit on the number of images.** Every image is accounted for in its batch and in
-  the totals; only the list in the result may be cut, to fit a payload.
+  the totals; only the list in the result may be cut, to fit a payload. The scan keeps
+  nothing else for each finished image, and continues as a new run between batches when
+  Temporal suggests it, so what it carries must fit a payload too (`next_input`).
 - **`workflows.py` runs in Temporal's sandbox:** deterministic, no I/O, no
   `reporting` import. `__init__.py` imports nothing.
 - **Import only `reporting.workflow_plugins` from Seizu**, and never list `seizu`

@@ -2,7 +2,8 @@
 
 Deterministic orchestration only: each image is one activity on the Trivy worker's
 own task queue. The scan hands its images to child workflows in batches, one batch
-after another, so that no workflow's history grows with the number of images.
+after another, and continues as a new run before its own history gets too long, so no
+history or state grows without limit.
 
 A failed image is recorded and the rest continue. After every image has had a turn,
 the failed ones are tried again in another pass. When no worker answers, or reports
@@ -33,13 +34,13 @@ with workflow.unsafe.imports_passed_through():
         REPORT_NOT_SAVED,
         SCAN_IMAGE_ACTIVITY,
         SCAN_INCOMPLETE,
-        STATUS_COMPLETED,
         STATUS_COMPLETED_WITH_ERRORS,
         WORKER_UNAVAILABLE,
         TrivyImageScanInput,
         TrivyImageScanResult,
         TrivyScanBatchResult,
         TrivyScanInput,
+        TrivyScanProgress,
         TrivyScanResult,
     )
 
@@ -48,6 +49,8 @@ BATCH_SIZE = 200
 # What the images listed in a scan's result may take, as JSON: below the 1 MB Seizu
 # accepts by default, and the 2 MB Temporal does.
 MAX_LISTED_BYTES = 750_000
+# What a scan may carry to its next run, as JSON: below Temporal's 2 MB.
+_MAX_CARRIED_BYTES = 1_900_000
 _MAX_RETRY_WAIT_SECONDS = 600
 # Above the worker's own limit for Trivy, for stopping it and saving the report.
 _TIMEOUT_MARGIN_SECONDS = 120
@@ -66,72 +69,89 @@ def _incomplete(message: str) -> ApplicationError:
     return ApplicationError(message, type=SCAN_INCOMPLETE, non_retryable=True)
 
 
-def summarize(results: list[TrivyImageScanResult]) -> TrivyScanResult:
-    """The scan's result: totals for every image, and as many images as fit."""
+def _fitting(images: list[TrivyImageScanResult], max_bytes: int) -> list[TrivyImageScanResult]:
+    """The first of ``images`` that together take up to ``max_bytes`` as JSON."""
+    size = 0
+    for count, image in enumerate(images):
+        size += len(json.dumps(asdict(image))) + 2
+        if size > max_bytes:
+            return images[:count]
+    return images
+
+
+def add_results(total: TrivyScanResult, results: list[TrivyImageScanResult]) -> None:
+    """Count images that are done, and list as many of them all as fit."""
     statuses = Counter(result.status for result in results)
-    vulnerabilities: Counter[str] = Counter()
+    total.images_total += len(results)
+    total.images_completed += statuses[IMAGE_COMPLETED]
+    total.images_failed += statuses[IMAGE_FAILED]
+    total.images_refused += statuses[IMAGE_NOT_ALLOWED]
+    vulnerabilities = Counter(total.vulnerabilities)
     for result in results:
         vulnerabilities.update(result.vulnerabilities)
-    listed: list[TrivyImageScanResult] = []
-    size = 0
-    for result in sorted(results, key=lambda result: result.status == IMAGE_COMPLETED):
-        size += len(json.dumps(asdict(result))) + 2
-        if size > MAX_LISTED_BYTES:
-            break
-        listed.append(result)
-    completed = statuses[IMAGE_COMPLETED]
-    return TrivyScanResult(
-        images=listed,
-        status=STATUS_COMPLETED if completed == len(results) else STATUS_COMPLETED_WITH_ERRORS,
-        images_total=len(results),
-        images_completed=completed,
-        images_failed=len(results) - completed - statuses[IMAGE_NOT_ALLOWED],
-        images_refused=statuses[IMAGE_NOT_ALLOWED],
-        images_omitted=len(results) - len(listed),
-        vulnerabilities=dict(sorted(vulnerabilities.items())),
-    )
+    total.vulnerabilities = dict(sorted(vulnerabilities.items()))
+    listed = sorted([*total.images, *results], key=lambda result: result.status == IMAGE_COMPLETED)
+    total.images = _fitting(listed, MAX_LISTED_BYTES)
+
+
+def next_input(scan: TrivyScanInput, pending: list[str], progress: TrivyScanProgress) -> TrivyScanInput:
+    """The input of the scan's next run, small enough for one payload."""
+    names = len(json.dumps([*pending, *progress.failed]))
+    images = _fitting(progress.result.images, max(0, _MAX_CARRIED_BYTES - names))
+    return replace(scan, images=pending, progress=replace(progress, result=replace(progress.result, images=images)))
 
 
 @workflow.defn(name="trivy_image_scan")
 class TrivyImageScanWorkflow:
     @workflow.run
     async def run(self, scan: TrivyScanInput) -> TrivyScanResult:
-        results: dict[str, TrivyImageScanResult] = {}
-        # Each image once: results are kept by name.
+        # Each image once.
         pending = list(dict.fromkeys(scan.images))
-        requested = len(pending)
-        for attempt in range(1, max(1, scan.retry_attempts) + 1):
-            if attempt > 1:
-                wait = min(scan.retry_wait_seconds * 4 ** (attempt - 2), _MAX_RETRY_WAIT_SECONDS)
-                workflow.logger.info("Trying %d failed images again in %ds", len(pending), wait)
-                await workflow.sleep(wait)
-            for start in range(0, len(pending), BATCH_SIZE):
-                batch = pending[start : start + BATCH_SIZE]
-                for result in await self._scan_batch(scan, batch, f"{attempt}-{start // BATCH_SIZE + 1}"):
-                    results[result.image] = result
-            pending = [image for image in pending if results[image].status == IMAGE_FAILED]
-            if not pending:
+        progress = scan.progress or TrivyScanProgress(images_requested=len(pending))
+        while True:
+            while pending:
+                batch, pending = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
+                progress.batches += 1
+                results = await self._scan_batch(scan, batch, progress.batches)
+                if progress.attempt < scan.retry_attempts:
+                    progress.failed += [result.image for result in results if result.status == IMAGE_FAILED]
+                    results = [result for result in results if result.status != IMAGE_FAILED]
+                add_results(progress.result, results)
+                # Between batches, when none is running.
+                if (pending or progress.failed) and workflow.info().is_continue_as_new_suggested():
+                    workflow.continue_as_new(next_input(scan, pending, progress))
+            if not progress.failed:
                 break
+            wait = min(scan.retry_wait_seconds * 4 ** (progress.attempt - 1), _MAX_RETRY_WAIT_SECONDS)
+            workflow.logger.info("Trying %d failed images again in %ds", len(progress.failed), wait)
+            await workflow.sleep(wait)
+            progress.attempt += 1
+            pending, progress.failed = progress.failed, []
 
-        if len(results) != requested:
-            raise _incomplete(f"{requested} images were to be scanned, and {len(results)} have a result")
-        summary = summarize(list(results.values()))
+        result = progress.result
+        if result.images_total != progress.images_requested:
+            raise _incomplete(
+                f"{progress.images_requested} images were to be scanned, and {result.images_total} have a result"
+            )
+        if result.images_completed != result.images_total:
+            result.status = STATUS_COMPLETED_WITH_ERRORS
+        result.images_omitted = result.images_total - len(result.images)
         workflow.logger.info(
             "Scanned %d images: %d completed, %d failed, %d refused",
-            summary.images_total,
-            summary.images_completed,
-            summary.images_failed,
-            summary.images_refused,
+            result.images_total,
+            result.images_completed,
+            result.images_failed,
+            result.images_refused,
         )
-        return summary
+        return result
 
     @staticmethod
-    async def _scan_batch(scan: TrivyScanInput, images: list[str], name: str) -> list[TrivyImageScanResult]:
+    async def _scan_batch(scan: TrivyScanInput, images: list[str], number: int) -> list[TrivyImageScanResult]:
         try:
             batch: TrivyScanBatchResult = await workflow.execute_child_workflow(
                 TrivyImageScanBatchWorkflow.run,
-                replace(scan, images=images),
-                id=f"{workflow.info().workflow_id}:batch-{name}",
+                replace(scan, images=images, progress=None),
+                id=f"{workflow.info().workflow_id}:batch-{number}",
             )
         except ChildWorkflowError as exc:
             # Fail with the batch's own reason, not "child workflow failed".
@@ -139,7 +159,7 @@ class TrivyImageScanWorkflow:
                 raise ApplicationError(exc.cause.message, type=exc.cause.type, non_retryable=True) from None
             raise
         if [result.image for result in batch.images] != images:
-            raise _incomplete(f"Batch {name} does not have one result for each of its {len(images)} images")
+            raise _incomplete(f"Batch {number} does not have one result for each of its {len(images)} images")
         return batch.images
 
 

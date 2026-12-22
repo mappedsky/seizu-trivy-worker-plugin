@@ -26,9 +26,9 @@ MATCH (tag:AWSECRRepositoryImage)-[:IMAGE]->(image:Image)
 RETURN DISTINCT {image: tag.repo_uri + '@' + image.digest} AS details
 ```
 
-- **Name images by the digest of one platform**, as above. A tag of a multi-platform
-  image resolves to the digest of its index, which cartography does not match to an
-  image, and Trivy scans only the `linux/amd64` one.
+- **Name images by the digest of one platform**, as above. The worker refuses a
+  multi-platform image, whether named by a tag or by the digest of its index:
+  cartography attaches findings to the image of one platform.
 - Seizu passes at most `TEMPORAL_WORKFLOW_MAX_RESULT_ROWS` rows to the activity (200 by
   default) and at most `WORKFLOW_QUERY_MAX_ROWS` from the query. Raise both for more
   images.

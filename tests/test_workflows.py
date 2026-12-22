@@ -2,12 +2,12 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowFailureError
+from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
@@ -22,9 +22,10 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyImageScanInput,
     TrivyImageScanResult,
     TrivyScanInput,
+    TrivyScanProgress,
     TrivyScanResult,
 )
-from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow, summarize
+from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow, add_results, next_input
 
 
 @pytest.fixture
@@ -127,12 +128,69 @@ def test_a_result_too_large_for_a_payload_keeps_failures_and_totals() -> None:
         for number in range(10_000)
     ]
     results.append(TrivyImageScanResult(image="last", status="failed", error="…" * 500))
-    summary = summarize(results)
+    summary = TrivyScanResult()
+    for start in range(0, len(results), 1000):
+        add_results(summary, results[start : start + 1000])
     assert summary.images[0].image == "last"
     assert (summary.images_total, summary.images_completed, summary.images_failed) == (10_001, 10_000, 1)
     assert summary.vulnerabilities == {"HIGH": 10_000}
-    assert summary.images_omitted == 10_001 - len(summary.images) > 0
     assert 700_000 < len(json.dumps(asdict(summary))) < 800_000
+
+
+def test_what_a_scan_carries_to_its_next_run_fits_in_a_payload() -> None:
+    names = [f"registry.example.com/{number}/" + "a" * 100 for number in range(12_000)]
+    progress = TrivyScanProgress(images_requested=20_000, failed=names[:1000])
+    add_results(progress.result, [TrivyImageScanResult(image=name, status="completed") for name in names[:8000]])
+    scan = TrivyScanInput(scheduled_query_id="sq-1", images=names)
+    carried = next_input(scan, names[1000:], progress)
+    assert 1_800_000 < len(json.dumps(asdict(carried))) < 2_000_000
+    assert carried.images == names[1000:]
+    assert carried.progress is not None and carried.progress.result.images
+    # Only the list is cut. What is left to do, and the totals, are not.
+    assert replace(carried.progress, result=progress.result) == progress
+    assert carried.progress.result.images_completed == 8000
+
+
+async def test_a_scan_with_a_long_history_continues_as_a_new_run() -> None:
+    scanned: list[str] = []
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        scanned.append(scan.image)
+        if scan.image == "gone" or scanned.count("7") == 1 and scan.image == "7":
+            raise ApplicationError("failed", type=SCAN_FAILED)
+        return TrivyImageScanResult(image=scan.image, status="completed", vulnerabilities={"LOW": 1})
+
+    images = ["gone", *(str(number) for number in range(workflows.BATCH_SIZE * 2))]
+    # A server that suggests it after every batch.
+    async with await WorkflowEnvironment.start_local(
+        dev_server_extra_args=["--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=5"]
+    ) as env:
+        scan = TrivyScanInput(
+            scheduled_query_id="sq-1",
+            images=images,
+            activity_task_queue="trivy",
+            retry_attempts=2,
+            retry_wait_seconds=0,
+            parallel_scans=20,
+        )
+        async with (
+            Worker(env.client, task_queue="seizu", workflows=WORKFLOWS),
+            Worker(env.client, task_queue="trivy", activities=[scanner]),
+        ):
+            handle = await env.client.start_workflow(TrivyImageScanWorkflow.run, scan, id="long", task_queue="seizu")
+            result = await handle.result()
+        first = env.client.get_workflow_handle("long", run_id=handle.first_execution_run_id)
+        assert (await first.describe()).status == WorkflowExecutionStatus.CONTINUED_AS_NEW
+    assert sorted(scanned) == sorted([*images, "7", "gone"])
+    assert (result.status, result.images_total, result.images_completed, result.images_failed) == (
+        "completed_with_errors",
+        len(images),
+        len(images) - 1,
+        1,
+    )
+    assert result.images[0].image == "gone"
+    assert (len(result.images), result.vulnerabilities) == (len(images), {"LOW": len(images) - 1})
 
 
 async def test_parallel_scans_are_limited_and_results_keep_their_order(env: WorkflowEnvironment) -> None:

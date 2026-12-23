@@ -3,6 +3,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -10,10 +11,13 @@ from temporalio import activity
 from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from temporalio.worker import UnsandboxedWorkflowRunner, Worker, WorkflowRunner
+from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from seizu_trivy_worker_plugin import workflows
 from seizu_trivy_worker_plugin.payloads import (
+    AUTHORIZE_IMAGES_ACTIVITY,
+    DELETE_OLD_RECORDS_ACTIVITY,
     FIND_RECENT_SCANS_ACTIVITY,
     IMAGE_REFUSED,
     RECORD_SCAN_ACTIVITY,
@@ -21,6 +25,8 @@ from seizu_trivy_worker_plugin.payloads import (
     SCAN_FAILED,
     SCAN_IMAGE_ACTIVITY,
     WORKER_UNAVAILABLE,
+    TrivyAuthorizeImagesInput,
+    TrivyAuthorizeImagesResult,
     TrivyImageScanInput,
     TrivyImageScanResult,
     TrivyRecentScansInput,
@@ -47,6 +53,9 @@ class Records:
         self.down = down
         self.lookups: list[TrivyRecentScansInput] = []
         self.recorded: list[str] = []
+        self.results: list[TrivyImageScanResult] = []
+        self.attempts = 0
+        self.deletions = 0
 
     def activities(self) -> list[Callable[..., Any]]:
         @activity.defn(name=FIND_RECENT_SCANS_ACTIVITY)
@@ -65,11 +74,29 @@ class Records:
 
         @activity.defn(name=RECORD_SCAN_ACTIVITY)
         async def record(result: TrivyImageScanResult) -> None:
+            self.attempts += 1
             if self.down:
-                raise ApplicationError("no database", non_retryable=True)
+                raise ConnectionError("no database")
             self.recorded.append(result.image)
+            self.results.append(result)
 
-        return [find, record]
+        @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
+        async def delete() -> None:
+            self.deletions += 1
+            if self.down:
+                raise ConnectionError("no database")
+
+        return [find, record, delete]
+
+
+@activity.defn(name=AUTHORIZE_IMAGES_ACTIVITY)
+async def _authorize(request: TrivyAuthorizeImagesInput) -> TrivyAuthorizeImagesResult:
+    """Refuses images named "banned…"."""
+    banned = [image for image in request.images if image.startswith("banned")]
+    return TrivyAuthorizeImagesResult(
+        allowed=[image for image in request.images if image not in banned],
+        refused=dict.fromkeys(banned, "not in an allowed registry"),
+    )
 
 
 async def _scan(
@@ -77,6 +104,8 @@ async def _scan(
     images: list[str],
     scanner: Callable[..., Any] | None,
     records: Records | None = None,
+    authorize: Callable[..., Any] | None = _authorize,
+    runner: WorkflowRunner | None = None,
     **options: Any,
 ) -> TrivyScanResult:
     queue = f"seizu-{uuid.uuid4()}"
@@ -90,14 +119,21 @@ async def _scan(
 
     async def run() -> TrivyScanResult:
         activities = (records or Records()).activities()
-        async with Worker(env.client, task_queue=queue, workflows=WORKFLOWS, activities=activities):
+        async with Worker(
+            env.client,
+            task_queue=queue,
+            workflows=WORKFLOWS,
+            activities=activities,
+            workflow_runner=runner or SandboxedWorkflowRunner(),
+        ):
             return await env.client.execute_workflow(
                 TrivyImageScanWorkflow.run, workflow_input, id=str(uuid.uuid4()), task_queue=queue
             )
 
+    scan_activities = [found for found in (scanner, authorize) if found is not None]
     if scanner is None:
         return await run()
-    async with Worker(env.client, task_queue=scan_queue, activities=[scanner]):
+    async with Worker(env.client, task_queue=scan_queue, activities=scan_activities):
         return await run()
 
 
@@ -310,9 +346,60 @@ async def test_recent_images_are_skipped_and_only_completed_scans_are_recorded(e
     assert result.vulnerabilities == {"HIGH": 3}
 
 
-async def test_a_scan_that_skips_every_image_completes_without_a_worker(env: WorkflowEnvironment) -> None:
-    result = await _scan(env, ["a", "b"], None, Records("a", "b"), rescan_after_seconds=60)
-    assert (result.status, result.images_total, result.images_skipped) == ("completed", 2, 2)
+@activity.defn(name=SCAN_IMAGE_ACTIVITY)
+async def _complete(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+    return TrivyImageScanResult(image=scan.image, status="completed")
+
+
+async def test_a_recent_scan_shows_nothing_of_an_image_the_worker_would_refuse(env: WorkflowEnvironment) -> None:
+    result = await _scan(env, ["a", "banned"], _complete, Records("a", "banned"), rescan_after_seconds=60)
+    assert [(image.image, image.status, image.vulnerabilities, image.report) for image in result.images] == [
+        ("banned", "refused", {}, ""),
+        ("a", "skipped", {"HIGH": 1}, ""),
+    ]
+    assert result.images[0].error == "not in an allowed registry"
+    assert (result.status, result.images_refused, result.images_completed) == ("completed_with_errors", 1, 0)
+
+
+async def test_a_worker_that_cannot_authorize_images_scans_them(env: WorkflowEnvironment) -> None:
+    records = Records("a", "b")
+    result = await _scan(env, ["a", "b"], _complete, records, authorize=None, rescan_after_seconds=60)
+    assert (result.images_completed, result.images_skipped) == (2, 0)
+
+
+async def test_recent_scans_are_not_used_without_a_worker(env: WorkflowEnvironment) -> None:
+    with pytest.raises(WorkflowFailureError) as excinfo:
+        await _scan(env, ["a"], None, Records("a"), rescan_after_seconds=60, queue_wait_seconds=1)
+    assert isinstance(excinfo.value.cause, ApplicationError)
+    assert excinfo.value.cause.type == WORKER_UNAVAILABLE
+
+
+async def test_a_database_that_fails_while_scanning_is_waited_for_once(
+    env: WorkflowEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workflows, "_RECORDS_TIMEOUT", timedelta(seconds=1))
+    records = Records(down=True)
+    images = [str(number) for number in range(30)]
+    # The sandbox would import the module again, with its own limit.
+    result = await _scan(env, images, _complete, records, runner=UnsandboxedWorkflowRunner())
+    assert (result.status, result.images_completed) == ("completed", 30)
+    # The first image's, tried again within its limit.
+    assert 1 <= records.attempts <= 3
+
+
+async def test_a_scan_is_recorded_with_when_it_completed(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        # An older worker does not say.
+        scanned_at = "" if scan.image == "old" else "2026-01-02T03:04:05+00:00"
+        return TrivyImageScanResult(image=scan.image, status="completed", scanned_at=scanned_at)
+
+    records = Records()
+    await _scan(env, ["new", "old"], scanner, records)
+    new, old = records.results
+    assert new.scanned_at == "2026-01-02T03:04:05+00:00"
+    assert datetime.now(UTC) - datetime.fromisoformat(old.scanned_at) < timedelta(minutes=5)
+    assert records.deletions == 1
 
 
 async def test_without_a_rescan_time_every_image_is_scanned_and_recorded(env: WorkflowEnvironment) -> None:
@@ -330,8 +417,11 @@ async def test_images_are_scanned_when_the_records_cannot_be_used(env: WorkflowE
     async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
         return TrivyImageScanResult(image=scan.image, status="completed")
 
-    result = await _scan(env, ["a", "b"], scanner, Records("a", down=True), rescan_after_seconds=60)
+    records = Records("a", down=True)
+    result = await _scan(env, ["a", "b"], scanner, records, rescan_after_seconds=60)
     assert (result.status, result.images_completed) == ("completed", 2)
+    # The lookup already found the database down.
+    assert records.attempts == 0
 
 
 async def test_an_image_with_a_recent_sbom_is_scanned_from_it(env: WorkflowEnvironment) -> None:

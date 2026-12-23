@@ -31,17 +31,23 @@ mypy read.
 - **This package does not know Trivy's version.** The worker builds the command, so
   Trivy is upgraded there alone.
 - **Durable names.** The workflow types `trivy_image_scan` and `trivy_image_scan_batch`,
-  the activities `scan_container_image`, `trivy_find_recent_scans` and `trivy_record_scan`,
+  the activities `scan_container_image`, `authorize_container_images`, `trivy_find_recent_scans`,
+  `trivy_record_scan` and `trivy_delete_old_records`,
   and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
 - **A running scan is replayed by the code that replaces this one.** Once a version is
   released, put any change to what a workflow schedules, its order or its child workflow ids
   behind `workflow.patched`. Changes before `0.1.0` needed none.
-- **Records only save work.** A scan goes on without the database. Only completed scans are
+- **Never report an earlier scan's findings before the Trivy worker allows the image.** Records
+  match by digest alone, in every registry. An image it does not answer for is scanned.
+- **Records only save work.** A scan goes on without the database, and after one failure the rest
+  of the batch does not wait for it. A record moves forward only, by when a scan completed, not
+  when it was recorded. Only completed scans are
   recorded, under the image's digest; an image named by tag is never skipped.
-- **A scan from an SBOM never puts off the next full one:** only a full scan moves
-  `full_scanned_at`. Whether there is an SBOM to use is for the worker to find out.
+- **A scan from an SBOM never puts off the next full one:** only a full scan
+  whose SBOM was saved moves `full_scanned_at`. Whether it is still usable is for the worker to
+  find out.
 - **Never edit a released revision** in `migrations/`; add one that only adds to the schema.
   Table names start with `plugin_trivy__`, which Seizu checks.
 - **No limit on the number of images.** Every image is accounted for in its batch and in

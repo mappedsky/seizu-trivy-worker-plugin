@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -12,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from seizu_trivy_worker_plugin import records
 from seizu_trivy_worker_plugin.payloads import MAX_SCAN_AGE_HOURS, TrivyImageScanResult, TrivyRecentScansInput
-from seizu_trivy_worker_plugin.records import find_recent_scans, image_scans, record_scan
+from seizu_trivy_worker_plugin.records import delete_old_records, find_recent_scans, image_scans, record_scan
 
 A = "sha256:" + "a" * 64
 B = "sha256:" + "b" * 64
@@ -49,6 +50,8 @@ def _completed(digest: str, **values: object) -> TrivyImageScanResult:
         digest=digest,
         report=f"{digest}.json",
         vulnerabilities={"HIGH": 2},
+        scanned_at=datetime.now(UTC).isoformat(),
+        sbom_saved=not values.get("from_sbom"),
     )
     for name, value in values.items():
         setattr(result, name, value)
@@ -103,12 +106,62 @@ async def test_a_digest_is_found_in_every_registry_and_a_tag_never(database: Asy
     assert [scan.image for scan in found.skipped] == images[1:]
 
 
+def _ago(hours: float) -> str:
+    return (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+
+
+async def _record(engine: AsyncEngine) -> sa.Row[Any]:
+    async with engine.connect() as connection:
+        return (await connection.execute(sa.select(image_scans))).one()
+
+
+async def test_an_older_scan_recorded_late_does_not_replace_a_newer_one(database: AsyncEngine) -> None:
+    await record_scan(_completed(A, scanned_at=_ago(1), from_sbom=True, vulnerabilities={"LOW": 1}))
+    newer = await _record(database)
+    await record_scan(_completed(A, scanned_at=_ago(3)))
+    row = await _record(database)
+    assert (row.vulnerabilities, row.scanned_at) == ({"LOW": 1}, newer.scanned_at)
+    # It is still the last full scan, which the newer one was not.
+    assert newer.full_scanned_at is None and row.full_scanned_at is not None
+    full = row.full_scanned_at
+    await record_scan(_completed(A, scanned_at=_ago(5)))
+    assert (await _record(database)).full_scanned_at == full
+
+
+async def test_recording_a_scan_again_does_not_make_it_newer(database: AsyncEngine) -> None:
+    scan = _completed(A, scanned_at=_ago(3))
+    await record_scan(scan)
+    await record_scan(scan)
+    assert await _find(2, 0) == ([], [])
+
+
+async def test_a_clock_ahead_of_seizus_does_not_put_off_the_next_scan(database: AsyncEngine) -> None:
+    await record_scan(_completed(A, scanned_at=_ago(-48)))
+    await _find(1, 0)
+    row = await _record(database)
+    assert row.scanned_at.replace(tzinfo=UTC) <= datetime.now(UTC)
+
+
+async def test_a_full_scan_whose_sbom_was_not_saved_offers_none(database: AsyncEngine) -> None:
+    await record_scan(_completed(A, sbom_saved=False))
+    assert await _find(0, 160) == ([], [])
+
+
+async def test_zero_finds_nothing_even_when_a_scan_is_recorded_meanwhile(database: AsyncEngine) -> None:
+    await record_scan(_completed(A))
+    # As if recorded after the lookup took the time.
+    await _age(database, A, hours=-1)
+    await _age_full_scan(database, A, hours=-1)
+    assert await _find(0, 0) == ([], [])
+
+
 async def test_a_later_scan_replaces_the_record_and_old_ones_are_deleted(database: AsyncEngine) -> None:
     await record_scan(_completed(A))
     await record_scan(_completed(B))
     await _age(database, A, hours=5)
     await _age(database, B, hours=MAX_SCAN_AGE_HOURS + 1)
     await record_scan(_completed(A, vulnerabilities={"LOW": 1}))
+    await delete_old_records()
     async with database.connect() as connection:
         rows = (await connection.execute(sa.select(image_scans))).all()
     assert [(row.digest, row.vulnerabilities) for row in rows] == [(A, {"LOW": 1})]

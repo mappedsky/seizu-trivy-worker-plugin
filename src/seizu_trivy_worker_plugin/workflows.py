@@ -6,9 +6,9 @@ after another, and continues as a new run before its own history gets too long, 
 history or state grows without limit.
 
 Completed scans are recorded in Seizu's database as they finish, and an image whose last
-scan is recent enough is skipped. One whose last full scan is recent enough is scanned
-from the SBOM it left. Records only save work: without the database, the scan goes on and
-scans every image in full.
+scan is recent enough is skipped, once the Trivy worker says it may still scan it. One
+whose last full scan is recent enough is scanned from the SBOM it left. Records only save
+work: without the database, the scan goes on and scans every image in full.
 
 A failed image is recorded in the result and the rest continue. After every image has had a turn,
 the failed ones are tried again in another pass. When no worker answers, or reports
@@ -38,6 +38,8 @@ from temporalio.exceptions import TimeoutError as TemporalTimeoutError
 
 with workflow.unsafe.imports_passed_through():
     from seizu_trivy_worker_plugin.payloads import (
+        AUTHORIZE_IMAGES_ACTIVITY,
+        DELETE_OLD_RECORDS_ACTIVITY,
         FIND_RECENT_SCANS_ACTIVITY,
         IMAGE_COMPLETED,
         IMAGE_FAILED,
@@ -50,6 +52,8 @@ with workflow.unsafe.imports_passed_through():
         SCAN_INCOMPLETE,
         STATUS_COMPLETED_WITH_ERRORS,
         WORKER_UNAVAILABLE,
+        TrivyAuthorizeImagesInput,
+        TrivyAuthorizeImagesResult,
         TrivyImageScanInput,
         TrivyImageScanResult,
         TrivyRecentScansInput,
@@ -76,9 +80,10 @@ _ERROR_TAIL_CHARS = 350
 # Where a result is listed: failed and refused images first, skipped ones last.
 _LISTED_ORDER = {IMAGE_COMPLETED: 1, IMAGE_SKIPPED: 2}
 _RECORDS_PATCH = "scan-records"
-# A database that is down for longer is done without.
-_RECORDS_TIMEOUT = timedelta(minutes=2)
-_RECORDS_ATTEMPT_TIMEOUT = timedelta(seconds=30)
+# A database that is down for longer is done without, for the rest of the batch.
+_RECORDS_TIMEOUT = timedelta(seconds=30)
+_RECORDS_ATTEMPT_TIMEOUT = timedelta(seconds=10)
+_AUTHORIZE_TIMEOUT = timedelta(minutes=1)
 
 
 def _shorten(error: str) -> str:
@@ -89,6 +94,18 @@ def _shorten(error: str) -> str:
 
 def _incomplete(message: str) -> ApplicationError:
     return ApplicationError(message, type=SCAN_INCOMPLETE, non_retryable=True)
+
+
+def _raise_if_unanswered(exc: ActivityError, scan: TrivyScanInput) -> None:
+    """Fail the scan if no Trivy worker took the activity: none would take the next one."""
+    if isinstance(exc.cause, TemporalTimeoutError) and exc.cause.type == TimeoutType.SCHEDULE_TO_START:
+        raise ApplicationError(
+            f"no Trivy worker picked up a scan from task queue '{scan.activity_task_queue}' within"
+            f" {scan.queue_wait_seconds}s. Check that the worker is running, and that its TRIVY_TASK_QUEUE"
+            " and TEMPORAL_NAMESPACE are Seizu's. If workers are only busy, raise TRIVY_QUEUE_WAIT_SECONDS",
+            type=WORKER_UNAVAILABLE,
+            non_retryable=True,
+        ) from None
 
 
 def _fitting(images: list[TrivyImageScanResult], max_bytes: int) -> list[TrivyImageScanResult]:
@@ -160,6 +177,8 @@ class TrivyImageScanWorkflow:
         if result.images_failed or result.images_refused:
             result.status = STATUS_COMPLETED_WITH_ERRORS
         result.images_omitted = result.images_total - len(result.images)
+        if workflow.patched(_RECORDS_PATCH):
+            await self._delete_old_records()
         workflow.logger.info(
             "Scanned %d images: %d completed, %d skipped, %d failed, %d refused",
             result.images_total,
@@ -169,6 +188,20 @@ class TrivyImageScanWorkflow:
             result.images_refused,
         )
         return result
+
+    @staticmethod
+    async def _delete_old_records() -> None:
+        try:
+            await workflow.execute_activity(
+                DELETE_OLD_RECORDS_ACTIVITY,
+                start_to_close_timeout=_RECORDS_ATTEMPT_TIMEOUT,
+                schedule_to_close_timeout=_RECORDS_TIMEOUT,
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except ActivityError as exc:
+            if is_cancelled_exception(exc):
+                raise
+            workflow.logger.error("Could not delete old scan records, so the next scan does: %s", exc.cause)
 
     @staticmethod
     async def _scan_batch(scan: TrivyScanInput, images: list[str], number: int) -> list[TrivyImageScanResult]:
@@ -192,12 +225,16 @@ class TrivyImageScanWorkflow:
 class TrivyImageScanBatchWorkflow:
     """Scans each image once, except those scanned recently."""
 
+    def __init__(self) -> None:
+        # False from the first time the database fails.
+        self._keeps_records = False
+
     @workflow.run
     async def run(self, scan: TrivyScanInput) -> TrivyScanBatchResult:
         # False only for a batch that started before scans were recorded.
-        keeps_records = workflow.patched(_RECORDS_PATCH)
-        recent = await self._recent_scans(scan) if keeps_records else TrivyRecentScansResult()
-        skipped = {result.image: result for result in recent.skipped}
+        self._keeps_records = workflow.patched(_RECORDS_PATCH)
+        recent = await self._recent_scans(scan) if self._keeps_records else TrivyRecentScansResult()
+        skipped = {result.image: result for result in await self._authorized(scan, recent.skipped)}
         use_sbom = set(recent.use_sbom)
         results = {index: skipped[image] for index, image in enumerate(scan.images) if image in skipped}
         # Shared by the tasks below: each takes the next image when it is free.
@@ -206,7 +243,7 @@ class TrivyImageScanBatchWorkflow:
         async def scan_remaining() -> None:
             for index, image in remaining:
                 results[index] = result = await self._scan_image(scan, image, image in use_sbom)
-                if keeps_records and result.status == IMAGE_COMPLETED:
+                if self._keeps_records and result.status == IMAGE_COMPLETED:
                     await self._record(result)
 
         tasks = [asyncio.create_task(scan_remaining()) for _ in range(max(1, scan.parallel_scans))]
@@ -220,8 +257,7 @@ class TrivyImageScanBatchWorkflow:
             raise _incomplete(f"{len(scan.images)} images were to be scanned, and {len(results)} have a result")
         return TrivyScanBatchResult(images=[results[index] for index in range(len(scan.images))])
 
-    @staticmethod
-    async def _recent_scans(scan: TrivyScanInput) -> TrivyRecentScansResult:
+    async def _recent_scans(self, scan: TrivyScanInput) -> TrivyRecentScansResult:
         if not (scan.rescan_after_seconds or scan.full_scan_after_seconds):
             return TrivyRecentScansResult()
         try:
@@ -239,24 +275,61 @@ class TrivyImageScanBatchWorkflow:
         except ActivityError as exc:
             if is_cancelled_exception(exc):
                 raise
-            workflow.logger.error("Could not look up recent scans, so every image is scanned in full: %s", exc.cause)
+            self._keeps_records = False
+            workflow.logger.error(
+                "Could not look up recent scans, so this batch is scanned in full and not recorded: %s", exc.cause
+            )
             return TrivyRecentScansResult()
         return found
 
     @staticmethod
-    async def _record(result: TrivyImageScanResult) -> None:
+    async def _authorized(scan: TrivyScanInput, skipped: list[TrivyImageScanResult]) -> list[TrivyImageScanResult]:
+        """The results of ``skipped`` that may be used, with a refusal for each image the worker would refuse.
+
+        An image the worker says nothing about is left out, and so is scanned.
+        """
+        if not skipped:
+            return []
+        try:
+            answer: TrivyAuthorizeImagesResult = await workflow.execute_activity(
+                AUTHORIZE_IMAGES_ACTIVITY,  # by name: registered on the Trivy worker
+                TrivyAuthorizeImagesInput(images=[result.image for result in skipped]),
+                result_type=TrivyAuthorizeImagesResult,
+                task_queue=scan.activity_task_queue,
+                schedule_to_start_timeout=timedelta(seconds=scan.queue_wait_seconds),
+                start_to_close_timeout=_AUTHORIZE_TIMEOUT,
+                # A worker older than this activity fails it every time.
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except ActivityError as exc:
+            if is_cancelled_exception(exc):
+                raise
+            _raise_if_unanswered(exc, scan)
+            workflow.logger.warning("The Trivy worker did not check recent images, so they are scanned: %s", exc.cause)
+            return []
+        allowed = set(answer.allowed)
+        return [result for result in skipped if result.image in allowed] + [
+            TrivyImageScanResult(image=image, status=IMAGE_NOT_ALLOWED, error=_shorten(error))
+            for image, error in answer.refused.items()
+        ]
+
+    async def _record(self, result: TrivyImageScanResult) -> None:
         try:
             await workflow.execute_activity(
                 RECORD_SCAN_ACTIVITY,
-                result,
+                # An older worker does not say when it finished.
+                replace(result, scanned_at=result.scanned_at or workflow.now().isoformat()),
                 start_to_close_timeout=_RECORDS_ATTEMPT_TIMEOUT,
                 schedule_to_close_timeout=_RECORDS_TIMEOUT,
             )
         except ActivityError as exc:
             if is_cancelled_exception(exc):
                 raise
+            self._keeps_records = False
             workflow.logger.error(
-                "Could not record the scan of %s, so the next run repeats it: %s", result.image, exc.cause
+                "Could not record the scan of %s. It and the rest of this batch are scanned again by the next run: %s",
+                result.image,
+                exc.cause,
             )
 
     @staticmethod
@@ -275,15 +348,8 @@ class TrivyImageScanBatchWorkflow:
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
         except ActivityError as exc:
+            _raise_if_unanswered(exc, scan)
             cause = exc.cause
-            if isinstance(cause, TemporalTimeoutError) and cause.type == TimeoutType.SCHEDULE_TO_START:
-                raise ApplicationError(
-                    f"no Trivy worker picked up a scan from task queue '{scan.activity_task_queue}' within"
-                    f" {scan.queue_wait_seconds}s. Check that the worker is running, and that its TRIVY_TASK_QUEUE"
-                    " and TEMPORAL_NAMESPACE are Seizu's. If workers are only busy, raise TRIVY_QUEUE_WAIT_SECONDS",
-                    type=WORKER_UNAVAILABLE,
-                    non_retryable=True,
-                ) from None
             if isinstance(cause, ApplicationError) and cause.type == REPORT_NOT_SAVED:
                 raise ApplicationError(cause.message, type=REPORT_NOT_SAVED, non_retryable=True) from None
             error = cause.message if isinstance(cause, ApplicationError) else str(cause or exc)

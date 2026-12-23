@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from temporalio import activity
 
 from seizu_trivy_worker_plugin.payloads import (
+    DELETE_OLD_RECORDS_ACTIVITY,
     FIND_RECENT_SCANS_ACTIVITY,
     IMAGE_SKIPPED,
     MAX_SCAN_AGE_HOURS,
@@ -28,6 +29,8 @@ from seizu_trivy_worker_plugin.payloads import (
 )
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# Records deleted at once. The next scan deletes more.
+_MAX_DELETED = 5000
 
 # Matches the revisions in ``migrations``.
 image_scans = sa.Table(
@@ -39,7 +42,7 @@ image_scans = sa.Table(
     sa.Column("vulnerabilities", sa.JSON, nullable=False),
     sa.Column("duration_seconds", sa.Float, nullable=False),
     sa.Column("scanned_at", sa.DateTime(timezone=True), nullable=False),
-    # The last scan that read the image itself. None if its record was deleted since.
+    # The last scan that read the image itself and saved its SBOM. None if there is no record of one.
     sa.Column("full_scanned_at", sa.DateTime(timezone=True), nullable=True),
 )
 
@@ -50,15 +53,24 @@ def _digest(image: str) -> str | None:
     return digest if _DIGEST_RE.fullmatch(digest) else None
 
 
+def _within(column: sa.Column[Any], now: datetime, seconds: int) -> sa.ColumnElement[bool]:
+    """Whether ``column`` is less than ``seconds`` old. Never for 0, also for a scan recorded after ``now``."""
+    return column > now - timedelta(seconds=seconds) if seconds else sa.false()
+
+
 @activity.defn(name=FIND_RECENT_SCANS_ACTIVITY)
 async def find_recent_scans(request: TrivyRecentScansInput) -> TrivyRecentScansResult:
-    """Which images to skip, with their last scan's findings, and which to scan from their SBOM."""
+    """Which images to skip, with their last scan's findings, and which to scan from their SBOM.
+
+    A digest matches in every registry. Whether an image may be scanned at all is for the
+    Trivy worker to say, before its findings are used.
+    """
     digests = {image: digest for image in request.images if (digest := _digest(image))}
     if not digests:
         return TrivyRecentScansResult()
     now = datetime.now(UTC)
-    recent = image_scans.c.scanned_at > now - timedelta(seconds=request.max_age_seconds)
-    has_sbom = image_scans.c.full_scanned_at > now - timedelta(seconds=request.max_sbom_age_seconds)
+    recent = _within(image_scans.c.scanned_at, now, request.max_age_seconds)
+    has_sbom = _within(image_scans.c.full_scanned_at, now, request.max_sbom_age_seconds)
     async with database_transaction() as connection:
         rows = await connection.execute(
             sa.select(image_scans, recent.label("recent")).where(
@@ -88,26 +100,46 @@ async def find_recent_scans(request: TrivyRecentScansInput) -> TrivyRecentScansR
 
 @activity.defn(name=RECORD_SCAN_ACTIVITY)
 async def record_scan(result: TrivyImageScanResult) -> None:
-    """Record a completed scan, and drop records too old for any activity to use."""
-    now = datetime.now(UTC)
-    values = {
-        "image": result.image,
-        "report": result.report,
-        "vulnerabilities": result.vulnerabilities,
-        "duration_seconds": result.duration_seconds,
-        "scanned_at": now,
+    """Record a completed scan, by when it completed: ``scanned_at``, not when this runs.
+
+    An older scan that is recorded late changes neither the findings nor the times of a newer one.
+    """
+    # The Trivy worker's clock may be ahead of this one.
+    scanned_at = min(datetime.fromisoformat(result.scanned_at), datetime.now(UTC))
+    insertion = insert(image_scans).values(
+        digest=result.digest,
+        image=result.image,
+        report=result.report,
+        vulnerabilities=result.vulnerabilities,
+        duration_seconds=result.duration_seconds,
+        scanned_at=scanned_at,
+        full_scanned_at=scanned_at if result.sbom_saved and not result.from_sbom else None,
+    )
+    old, new = image_scans.c, insertion.excluded
+    is_newer = new.scanned_at >= old.scanned_at
+    values: dict[str, sa.ColumnElement[Any]] = {
+        name: sa.case((is_newer, new[name]), else_=old[name])
+        for name in ("image", "report", "vulnerabilities", "duration_seconds", "scanned_at")
     }
-    if not result.from_sbom:
-        values["full_scanned_at"] = now
+    # On its own: the older of two overlapping scans can be the only full one.
+    is_newer_full = sa.or_(old.full_scanned_at.is_(None), new.full_scanned_at > old.full_scanned_at)
+    values["full_scanned_at"] = sa.case((is_newer_full, new.full_scanned_at), else_=old.full_scanned_at)
     async with database_transaction() as connection:
-        await connection.execute(
-            insert(image_scans)
-            .values(digest=result.digest, **values)
-            .on_conflict_do_update(index_elements=[image_scans.c.digest], set_=values)
-        )
-        await connection.execute(
-            sa.delete(image_scans).where(image_scans.c.scanned_at < now - timedelta(hours=MAX_SCAN_AGE_HOURS))
-        )
+        await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=values))
 
 
-ACTIVITIES: list[Callable[..., Any]] = [find_recent_scans, record_scan]
+@activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
+async def delete_old_records() -> None:
+    """Delete records too old for any activity to use, up to a limit."""
+    expired = (
+        sa.select(image_scans.c.digest)
+        .where(image_scans.c.scanned_at < datetime.now(UTC) - timedelta(hours=MAX_SCAN_AGE_HOURS))
+        .limit(_MAX_DELETED)
+        # Wait for no other scan: one that holds a record is replacing or deleting it.
+        .with_for_update(skip_locked=True)
+    )
+    async with database_transaction() as connection:
+        await connection.execute(sa.delete(image_scans).where(image_scans.c.digest.in_(expired)))
+
+
+ACTIVITIES: list[Callable[..., Any]] = [find_recent_scans, record_scan, delete_old_records]

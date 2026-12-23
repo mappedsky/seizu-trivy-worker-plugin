@@ -37,15 +37,18 @@ RETURN DISTINCT {image: tag.repo_uri + '@' + image.digest} AS details
   and listed with the results of that scan. Set it a few hours below the time between runs:
   20, the default, suits a daily run. 0 scans every image. An image named by tag is always
   scanned.
+- The Trivy worker is asked first whether it may still scan a skipped image, so it must be
+  running even when every image is skipped. An image it refuses shows no earlier results.
 - An image due again is scanned from the package list (SBOM) that its last full scan saved,
   without downloading it, until **Full scan after (hours)** has passed since that scan: 160
   by default, for a full scan each week. 0 scans every image in full. The worker scans in
-  full anyway if it has no SBOM. This needs worker `0.77.0.1`; an older one always scans in
+  full anyway if it has no usable SBOM. This needs worker `0.77.0.1`; an older one always scans in
   full.
 - Keep reports for longer than the time between scans. A skipped image gets no new report, and cartography
   drops the findings of one whose report is gone.
 - A failed image is recorded and the others continue. Once all have had a turn, the
   failed ones are tried again. An image the worker refuses is not.
+- If the database fails, the images of that batch are scanned and not recorded.
 - If no worker answers, or the worker cannot save reports, the whole scan fails with the
   reason.
 

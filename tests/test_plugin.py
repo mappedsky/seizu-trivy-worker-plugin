@@ -30,7 +30,11 @@ def test_seizu_loads_the_installed_plugin() -> None:
 
 def test_the_activities_are_registered_under_the_names_the_workflow_calls() -> None:
     names = [getattr(fn, "__temporal_activity_definition").name for fn in PLUGIN.temporal_activities()]  # noqa: B009
-    assert names == [payloads.FIND_RECENT_SCANS_ACTIVITY, payloads.RECORD_SCAN_ACTIVITY]
+    assert names == [
+        payloads.FIND_RECENT_SCANS_ACTIVITY,
+        payloads.RECORD_SCAN_ACTIVITY,
+        payloads.DELETE_OLD_RECORDS_ACTIVITY,
+    ]
 
 
 def test_the_migrations_package_is_installed() -> None:

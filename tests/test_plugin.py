@@ -1,5 +1,6 @@
 import importlib.metadata
 import importlib.resources
+import os
 import subprocess
 import sys
 
@@ -33,19 +34,22 @@ def test_the_activities_are_registered_under_the_names_the_workflow_calls() -> N
     assert names == [
         payloads.FIND_RECENT_SCANS_ACTIVITY,
         payloads.RECORD_SCAN_ACTIVITY,
+        payloads.RECORD_ATTEMPT_ACTIVITY,
         payloads.DELETE_OLD_RECORDS_ACTIVITY,
     ]
 
 
 def test_the_migrations_package_is_installed() -> None:
     assert PLUGIN.database_migrations is not None
-    assert (importlib.resources.files(PLUGIN.database_migrations) / "0001_image_scans.py").is_file()
+    package = importlib.resources.files(PLUGIN.database_migrations)
+    assert all((package / name).is_file() for name in ("0001_image_scans.py", "0002_last_attempts.py"))
 
 
 def test_durable_names() -> None:
     assert payloads.SCAN_IMAGE_ACTIVITY == "scan_container_image"
     assert payloads.FIND_RECENT_SCANS_ACTIVITY == "trivy_find_recent_scans"
     assert payloads.RECORD_SCAN_ACTIVITY == "trivy_record_scan"
+    assert payloads.RECORD_ATTEMPT_ACTIVITY == "trivy_record_attempt"
     assert payloads.TrivyScanInput(scheduled_query_id="").activity_task_queue == "seizu-trivy"
 
 
@@ -72,3 +76,21 @@ def test_shared_and_workflow_modules_do_not_import_seizu(module: str) -> None:
 def test_the_package_does_not_require_seizu() -> None:
     requires = importlib.metadata.requires("seizu-trivy-worker-plugin") or []
     assert not [name for name in requires if name.startswith("seizu")]
+
+
+def test_the_graph_names_are_the_documented_ones() -> None:
+    """Durable: nothing removes nodes under an old name, and operators grant these by name."""
+    (dataset,) = PLUGIN.graph_sync_datasets
+    assert (dataset.name, dataset.label, dataset.key) == ("image_scans", "SeizuTrivyImageScan", "digest")
+    assert [(link.relationship, link.label, link.label_property) for link in dataset.links] == [
+        ("SEIZU_SCANNED", "Image", "_ont_digest")
+    ]
+
+
+def test_declaring_the_dataset_does_not_load_the_database_code() -> None:
+    code = "import sys, seizu_trivy_worker_plugin.plugin; sys.exit('seizu_trivy_worker_plugin.records' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], check=False, env=_with_seizu()).returncode == 0  # noqa: S603
+
+
+def _with_seizu() -> dict[str, str]:
+    return {**os.environ, "PYTHONPATH": ".seizu"}

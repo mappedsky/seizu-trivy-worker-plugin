@@ -20,6 +20,7 @@ from seizu_trivy_worker_plugin.payloads import (
     DELETE_OLD_RECORDS_ACTIVITY,
     FIND_RECENT_SCANS_ACTIVITY,
     IMAGE_REFUSED,
+    RECORD_ATTEMPT_ACTIVITY,
     RECORD_SCAN_ACTIVITY,
     REPORT_NOT_SAVED,
     SCAN_FAILED,
@@ -31,6 +32,7 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyImageScanResult,
     TrivyRecentScansInput,
     TrivyRecentScansResult,
+    TrivyRecordAttemptInput,
     TrivyScanInput,
     TrivyScanProgress,
     TrivyScanResult,
@@ -54,6 +56,8 @@ class Records:
         self.lookups: list[TrivyRecentScansInput] = []
         self.recorded: list[str] = []
         self.results: list[TrivyImageScanResult] = []
+        self.statuses: list[tuple[str, str]] = []
+        self.attempted_at: list[str] = []
         self.attempts = 0
         self.failures = failures
         self.times: list[str] = []
@@ -75,13 +79,21 @@ class Records:
             )
 
         @activity.defn(name=RECORD_SCAN_ACTIVITY)
-        async def record(result: TrivyImageScanResult) -> None:
+        async def record_scan(result: TrivyImageScanResult) -> None:
+            raise ApplicationError("only for workflows that started earlier", non_retryable=True)
+
+        @activity.defn(name=RECORD_ATTEMPT_ACTIVITY)
+        async def record(attempt: TrivyRecordAttemptInput) -> None:
+            result = attempt.result
             self.attempts += 1
+            self.attempted_at.append(attempt.attempted_at)
             self.times.append(result.scanned_at)
             if self.down or self.attempts <= self.failures:
                 raise ConnectionError("no database")
-            self.recorded.append(result.image)
-            self.results.append(result)
+            self.statuses.append((result.image, result.status))
+            if result.status == "completed":
+                self.recorded.append(result.image)
+                self.results.append(result)
 
         @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
         async def delete() -> None:
@@ -89,7 +101,7 @@ class Records:
             if self.down:
                 raise ConnectionError("no database")
 
-        return [find, record, delete]
+        return [find, record_scan, record, delete]
 
 
 @activity.defn(name=AUTHORIZE_IMAGES_ACTIVITY)
@@ -320,7 +332,7 @@ async def test_a_missing_worker_fails_the_scan_and_says_what_to_check(env: Workf
     assert "TRIVY_TASK_QUEUE" in cause.message
 
 
-async def test_recent_images_are_skipped_and_only_completed_scans_are_recorded(env: WorkflowEnvironment) -> None:
+async def test_recent_images_are_skipped_and_every_other_outcome_is_recorded(env: WorkflowEnvironment) -> None:
     scanned: list[str] = []
 
     @activity.defn(name=SCAN_IMAGE_ACTIVITY)
@@ -336,7 +348,7 @@ async def test_recent_images_are_skipped_and_only_completed_scans_are_recorded(e
     images = ["recent", "due", "refused", "broken"]
     result = await _scan(env, images, scanner, records, rescan_after_seconds=60, retry_attempts=1)
     assert scanned == ["due", "refused", "broken"]
-    assert records.recorded == ["due"]
+    assert records.statuses == [("due", "completed"), ("refused", "refused"), ("broken", "failed")]
     assert records.lookups == [TrivyRecentScansInput(images=images, max_age_seconds=60)]
     assert [(image.image, image.status) for image in result.images] == [
         ("refused", "refused"),
@@ -355,7 +367,9 @@ async def _complete(scan: TrivyImageScanInput) -> TrivyImageScanResult:
 
 
 async def test_a_recent_scan_shows_nothing_of_an_image_the_worker_would_refuse(env: WorkflowEnvironment) -> None:
-    result = await _scan(env, ["a", "banned"], _complete, Records("a", "banned"), rescan_after_seconds=60)
+    records = Records("a", "banned")
+    result = await _scan(env, ["a", "banned"], _complete, records, rescan_after_seconds=60)
+    assert records.statuses == [("banned", "refused")]
     assert [(image.image, image.status, image.vulnerabilities, image.report) for image in result.images] == [
         ("banned", "refused", {}, ""),
         ("a", "skipped", {"HIGH": 1}, ""),
@@ -400,7 +414,7 @@ async def test_every_attempt_to_record_a_scan_has_the_same_time(env: WorkflowEnv
     records = Records(failures=2)
     await _scan(env, ["a"], scanner, records)
     assert records.attempts == 3
-    assert len(set(records.times)) == 1
+    assert len(set(records.times)) == len(set(records.attempted_at)) == 1
     assert datetime.fromisoformat(records.times[0]) <= datetime.now(UTC)
 
 

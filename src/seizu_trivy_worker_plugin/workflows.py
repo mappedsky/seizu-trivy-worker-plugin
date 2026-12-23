@@ -5,7 +5,7 @@ own task queue. The scan hands its images to child workflows in batches, one bat
 after another, and continues as a new run before its own history gets too long, so no
 history or state grows without limit.
 
-Completed scans are recorded in Seizu's database as they finish, and an image whose last
+How each image's scan ended is recorded in Seizu's database, and an image whose last completed
 scan is recent enough is skipped, once the Trivy worker says it may still scan it. One
 whose last full scan is recent enough is scanned from the SBOM it left. Records only save
 work: without the database, the scan goes on and scans every image in full.
@@ -46,6 +46,7 @@ with workflow.unsafe.imports_passed_through():
         IMAGE_NOT_ALLOWED,
         IMAGE_REFUSED,
         IMAGE_SKIPPED,
+        RECORD_ATTEMPT_ACTIVITY,
         RECORD_SCAN_ACTIVITY,
         REPORT_NOT_SAVED,
         SCAN_IMAGE_ACTIVITY,
@@ -58,6 +59,7 @@ with workflow.unsafe.imports_passed_through():
         TrivyImageScanResult,
         TrivyRecentScansInput,
         TrivyRecentScansResult,
+        TrivyRecordAttemptInput,
         TrivyScanBatchResult,
         TrivyScanInput,
         TrivyScanProgress,
@@ -80,6 +82,7 @@ _ERROR_TAIL_CHARS = 350
 # Where a result is listed: failed and refused images first, skipped ones last.
 _LISTED_ORDER = {IMAGE_COMPLETED: 1, IMAGE_SKIPPED: 2}
 _RECORDS_PATCH = "scan-records"
+_ATTEMPTS_PATCH = "scan-attempts"
 # A database that is down for longer is done without, for the rest of the batch.
 _RECORDS_TIMEOUT = timedelta(seconds=30)
 _RECORDS_ATTEMPT_TIMEOUT = timedelta(seconds=10)
@@ -239,13 +242,19 @@ class TrivyImageScanBatchWorkflow:
     def __init__(self) -> None:
         # False from the first time the database fails.
         self._keeps_records = False
+        self._keeps_attempts = False
 
     @workflow.run
     async def run(self, scan: TrivyScanInput) -> TrivyScanBatchResult:
         # False only for a batch that started before scans were recorded.
         self._keeps_records = workflow.patched(_RECORDS_PATCH)
+        # False only for a batch that started when only completed scans were.
+        self._keeps_attempts = workflow.patched(_ATTEMPTS_PATCH)
         recent = await self._recent_scans(scan) if self._keeps_records else TrivyRecentScansResult()
         skipped = {result.image: result for result in await self._authorized(scan, recent.skipped)}
+        for result in skipped.values():
+            if result.status == IMAGE_NOT_ALLOWED:
+                await self._record(result)
         use_sbom = set(recent.use_sbom)
         results = {index: skipped[image] for index, image in enumerate(scan.images) if image in skipped}
         # Shared by the tasks below: each takes the next image when it is free.
@@ -254,8 +263,7 @@ class TrivyImageScanBatchWorkflow:
         async def scan_remaining() -> None:
             for index, image in remaining:
                 results[index] = result = await self._scan_image(scan, image, image in use_sbom)
-                if self._keeps_records and result.status == IMAGE_COMPLETED:
-                    await self._record(result)
+                await self._record(result)
 
         tasks = [asyncio.create_task(scan_remaining()) for _ in range(max(1, scan.parallel_scans))]
         try:
@@ -325,11 +333,17 @@ class TrivyImageScanBatchWorkflow:
         ]
 
     async def _record(self, result: TrivyImageScanResult) -> None:
+        completed = result.status == IMAGE_COMPLETED
+        if not self._keeps_records or not (completed or self._keeps_attempts):
+            return
+        # The times are set here, once, so that trying to record it again does not make it look newer.
+        now = workflow.now()
+        if completed:
+            result = replace(result, scanned_at=completed_at(result.scanned_at, now).isoformat())
         try:
             await workflow.execute_activity(
-                RECORD_SCAN_ACTIVITY,
-                # Set here, once, so that a later attempt does not make the scan look newer.
-                replace(result, scanned_at=completed_at(result.scanned_at, workflow.now()).isoformat()),
+                RECORD_ATTEMPT_ACTIVITY if self._keeps_attempts else RECORD_SCAN_ACTIVITY,
+                TrivyRecordAttemptInput(result, attempted_at=now.isoformat()) if self._keeps_attempts else result,
                 start_to_close_timeout=_RECORDS_ATTEMPT_TIMEOUT,
                 schedule_to_close_timeout=_RECORDS_TIMEOUT,
             )
@@ -338,7 +352,7 @@ class TrivyImageScanBatchWorkflow:
                 raise
             self._keeps_records = False
             workflow.logger.error(
-                "Could not record the scan of %s. It and the rest of this batch are scanned again by the next run: %s",
+                "Could not record the scan of %s. The rest of this batch is not recorded either: %s",
                 result.image,
                 exc.cause,
             )

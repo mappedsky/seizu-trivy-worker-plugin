@@ -8,13 +8,14 @@ images are not recorded, so the next run tries them again.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
-from reporting.workflow_plugins import database_transaction
+from reporting.workflow_plugins import database_transaction, enqueue_graph_sync
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncConnection
 from temporalio import activity
 
 from seizu_trivy_worker_plugin.payloads import (
@@ -31,6 +32,7 @@ from seizu_trivy_worker_plugin.payloads import (
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # Records deleted at once. The next scan deletes more.
 _MAX_DELETED = 5000
+_SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 
 # Matches the revisions in ``migrations``.
 image_scans = sa.Table(
@@ -126,6 +128,7 @@ async def record_scan(result: TrivyImageScanResult) -> None:
     values["full_scanned_at"] = sa.case((is_newer_full, new.full_scanned_at), else_=old.full_scanned_at)
     async with database_transaction() as connection:
         await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=values))
+        await _queue_for_graph(connection, [result.digest])
 
 
 @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
@@ -139,7 +142,44 @@ async def delete_old_records() -> None:
         .with_for_update(skip_locked=True)
     )
     async with database_transaction() as connection:
-        await connection.execute(sa.delete(image_scans).where(image_scans.c.digest.in_(expired)))
+        deleted = await connection.scalars(
+            sa.delete(image_scans).where(image_scans.c.digest.in_(expired)).returning(image_scans.c.digest)
+        )
+        await _queue_for_graph(connection, deleted.all())
+
+
+async def _queue_for_graph(connection: AsyncConnection, digests: Sequence[str]) -> None:
+    """Have graph sync read these records again, once this transaction is committed."""
+    await enqueue_graph_sync(connection, "trivy", "image_scans", digests)
+
+
+def _iso(time: datetime | None) -> str | None:
+    return time.astimezone(UTC).isoformat() if time else None
+
+
+async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
+    """The records of these images, or of all, as :data:`seizu_trivy_worker_plugin.graph.IMAGE_SCANS` has them."""
+    columns = image_scans.c
+    query = sa.select(
+        columns.digest, columns.image, columns.vulnerabilities, columns.scanned_at, columns.full_scanned_at
+    )
+    if digests is not None:
+        query = query.where(columns.digest.in_(digests))
+    async with database_transaction() as connection:
+        rows = (await connection.execute(query)).all()
+    scans = []
+    for row in rows:
+        counts = {severity.lower(): count for severity, count in row.vulnerabilities.items()}
+        scans.append(
+            {
+                "digest": row.digest,
+                "image": row.image,
+                "scanned_at": _iso(row.scanned_at),
+                "full_scanned_at": _iso(row.full_scanned_at),
+                **{severity: counts.get(severity, 0) for severity in _SEVERITIES},
+            }
+        )
+    return scans
 
 
 ACTIVITIES: list[Callable[..., Any]] = [find_recent_scans, record_scan, delete_old_records]

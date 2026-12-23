@@ -1,5 +1,5 @@
 import importlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,13 +12,29 @@ from alembic.operations import Operations
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from seizu_trivy_worker_plugin import records
+from seizu_trivy_worker_plugin.graph import IMAGE_SCANS
 from seizu_trivy_worker_plugin.payloads import MAX_SCAN_AGE_HOURS, TrivyImageScanResult, TrivyRecentScansInput
-from seizu_trivy_worker_plugin.records import delete_old_records, find_recent_scans, image_scans, record_scan
+from seizu_trivy_worker_plugin.plugin import PLUGIN
+from seizu_trivy_worker_plugin.records import (
+    delete_old_records,
+    find_recent_scans,
+    image_scans,
+    record_scan,
+)
 
 A = "sha256:" + "a" * 64
 B = "sha256:" + "b" * 64
 HOUR = 3600
 A_IMAGE = f"ghcr.io/acme/app@{A}"
+
+
+# What was queued for graph sync.
+queued: list[tuple[str, str, list[str]]] = []
+
+
+async def _enqueue(connection: AsyncConnection, plugin: str, dataset: str, keys: Iterable[str]) -> None:
+    assert connection.in_transaction()
+    queued.append((plugin, dataset, list(keys)))
 
 
 def _migrate(connection: sa.Connection) -> None:
@@ -39,6 +55,8 @@ async def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIter
     async with engine.begin() as connection:
         await connection.run_sync(_migrate)
     monkeypatch.setattr(records, "database_transaction", transaction)
+    monkeypatch.setattr(records, "enqueue_graph_sync", _enqueue)
+    queued.clear()
     yield engine
     await engine.dispose()
 
@@ -197,3 +215,27 @@ async def test_a_scan_from_an_sbom_does_not_put_off_the_full_scan(database: Asyn
 async def test_a_full_scan_is_due_when_the_last_one_is_unknown(database: AsyncEngine) -> None:
     await record_scan(_completed(A, from_sbom=True))
     assert await _find(0, 160) == ([], [])
+
+
+async def test_recorded_and_deleted_scans_are_queued_for_graph_sync(database: AsyncEngine) -> None:
+    await record_scan(_completed(A))
+    await record_scan(_completed(B))
+    await _age(database, B, hours=MAX_SCAN_AGE_HOURS + 1)
+    await delete_old_records()
+    assert queued == [("trivy", "image_scans", [digest]) for digest in (A, B, B)]
+    # The names Seizu knows the dataset by.
+    assert (PLUGIN.name, IMAGE_SCANS.name) == ("trivy", "image_scans")
+
+
+async def test_graph_sync_reads_what_the_dataset_declares(database: AsyncEngine) -> None:
+    await record_scan(_completed(A, vulnerabilities={"CRITICAL": 1, "LOW": 4}))
+    await record_scan(_completed(B, from_sbom=True, vulnerabilities={}))
+    (scan,) = await IMAGE_SCANS.read([A])
+    assert set(scan) == set(IMAGE_SCANS.properties)
+    assert (scan["digest"], scan["image"]) == (A, A_IMAGE)
+    assert [scan[name] for name in ("critical", "high", "medium", "low", "unknown")] == [1, 0, 0, 4, 0]
+    assert datetime.fromisoformat(scan["scanned_at"]).tzinfo is not None
+    assert scan["full_scanned_at"] == scan["scanned_at"]
+    scans = {scan["digest"]: scan for scan in await IMAGE_SCANS.read(None)}
+    assert set(scans) == {A, B} and scans[B]["full_scanned_at"] is None
+    assert await IMAGE_SCANS.read(["sha256:" + "c" * 64]) == []

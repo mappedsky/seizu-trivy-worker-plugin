@@ -14,6 +14,7 @@ Under `src/seizu_trivy_worker_plugin/`:
 | `plugin.py` | Seizu | The `WorkflowPlugin` it loads |
 | `config.py`, `settings.py` | Seizu | The form, save-time checks, workflow input, and settings |
 | `records.py`, `migrations/` | Seizu's Temporal worker | The last scan of each image: activities, and the table's Alembic revisions |
+| `graph.py` | Seizu | What graph sync may copy into the graph from the records |
 | `workflows.py` | Seizu's Temporal worker | The Temporal workflows: the scan, and one batch of it |
 
 `SEIZU_REF` is the Seizu commit whose `reporting.workflow_plugins` the tests and
@@ -50,6 +51,9 @@ mypy read.
   find out.
 - **Never edit a released revision** in `migrations/`; add one that only adds to the schema.
   Table names start with `plugin_trivy__`, which Seizu checks.
+- **Every write to a record calls `_queue_for_graph` in its transaction.** What is copied is in
+  `IMAGE_SCANS`, whose `synced` text an admin agrees to: state every property there. Never add
+  where reports are kept. Its names are durable.
 - **No limit on the number of images.** Every image is accounted for in its batch and in
   the totals; only the list in the result may be cut, to fit a payload. The scan keeps
   nothing else for each finished image, and continues as a new run between batches when

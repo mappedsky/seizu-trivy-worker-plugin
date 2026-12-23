@@ -11,6 +11,7 @@ from reporting.workflow_plugins import (
 )
 
 from seizu_trivy_worker_plugin import config, payloads, settings
+from seizu_trivy_worker_plugin.graph import IMAGE_SCANS
 
 
 def _summary(value: payloads.TrivyScanResult) -> str:
@@ -53,4 +54,5 @@ PLUGIN = WorkflowPlugin(
     temporal_workflows=_temporal_workflows,
     temporal_activities=_temporal_activities,
     database_migrations="seizu_trivy_worker_plugin.migrations",
+    graph_sync_datasets=[IMAGE_SCANS],
 )

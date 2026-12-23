@@ -1,5 +1,6 @@
 import importlib.metadata
 import importlib.resources
+import os
 import subprocess
 import sys
 
@@ -72,3 +73,21 @@ def test_shared_and_workflow_modules_do_not_import_seizu(module: str) -> None:
 def test_the_package_does_not_require_seizu() -> None:
     requires = importlib.metadata.requires("seizu-trivy-worker-plugin") or []
     assert not [name for name in requires if name.startswith("seizu")]
+
+
+def test_the_graph_names_are_the_documented_ones() -> None:
+    """Durable: nothing removes nodes under an old name, and operators grant these by name."""
+    (dataset,) = PLUGIN.graph_sync_datasets
+    assert (dataset.name, dataset.label, dataset.key) == ("image_scans", "SeizuTrivyImageScan", "digest")
+    assert [(link.relationship, link.label, link.label_property) for link in dataset.links] == [
+        ("SEIZU_SCANNED", "Image", "_ont_digest")
+    ]
+
+
+def test_declaring_the_dataset_does_not_load_the_database_code() -> None:
+    code = "import sys, seizu_trivy_worker_plugin.plugin; sys.exit('seizu_trivy_worker_plugin.records' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], check=False, env=_with_seizu()).returncode == 0  # noqa: S603
+
+
+def _with_seizu() -> dict[str, str]:
+    return {**os.environ, "PYTHONPATH": ".seizu"}

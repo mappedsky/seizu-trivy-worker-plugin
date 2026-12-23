@@ -1,4 +1,5 @@
 import importlib.metadata
+import importlib.resources
 import subprocess
 import sys
 
@@ -27,8 +28,24 @@ def test_seizu_loads_the_installed_plugin() -> None:
     assert names == ["trivy_image_scan", "trivy_image_scan_batch"]
 
 
+def test_the_activities_are_registered_under_the_names_the_workflow_calls() -> None:
+    names = [getattr(fn, "__temporal_activity_definition").name for fn in PLUGIN.temporal_activities()]  # noqa: B009
+    assert names == [
+        payloads.FIND_RECENT_SCANS_ACTIVITY,
+        payloads.RECORD_SCAN_ACTIVITY,
+        payloads.DELETE_OLD_RECORDS_ACTIVITY,
+    ]
+
+
+def test_the_migrations_package_is_installed() -> None:
+    assert PLUGIN.database_migrations is not None
+    assert (importlib.resources.files(PLUGIN.database_migrations) / "0001_image_scans.py").is_file()
+
+
 def test_durable_names() -> None:
     assert payloads.SCAN_IMAGE_ACTIVITY == "scan_container_image"
+    assert payloads.FIND_RECENT_SCANS_ACTIVITY == "trivy_find_recent_scans"
+    assert payloads.RECORD_SCAN_ACTIVITY == "trivy_record_scan"
     assert payloads.TrivyScanInput(scheduled_query_id="").activity_task_queue == "seizu-trivy"
 
 

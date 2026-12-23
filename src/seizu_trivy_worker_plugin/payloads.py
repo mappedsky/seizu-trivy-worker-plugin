@@ -12,6 +12,16 @@ refuses.
 from dataclasses import dataclass, field
 
 SCAN_IMAGE_ACTIVITY = "scan_container_image"
+# Whether the worker may scan each image, without scanning it.
+AUTHORIZE_IMAGES_ACTIVITY = "authorize_container_images"
+# These run in Seizu's Temporal worker, not the Trivy worker.
+FIND_RECENT_SCANS_ACTIVITY = "trivy_find_recent_scans"
+RECORD_SCAN_ACTIVITY = "trivy_record_scan"
+DELETE_OLD_RECORDS_ACTIVITY = "trivy_delete_old_records"
+
+# The longest an activity may go without a scan, or a full scan, of an image. Records of
+# older scans are deleted.
+MAX_SCAN_AGE_HOURS = 365 * 24
 
 # ``ApplicationError.type`` values the worker raises.
 # The worker will not scan the image, now or later: not a valid reference, in a
@@ -30,6 +40,8 @@ SCAN_INCOMPLETE = "TrivyScanIncomplete"
 IMAGE_COMPLETED = "completed"
 IMAGE_FAILED = "failed"
 IMAGE_NOT_ALLOWED = "refused"
+# Not scanned: its last scan is recent enough.
+IMAGE_SKIPPED = "skipped"
 
 # TrivyScanResult.status values.
 STATUS_COMPLETED = "completed"
@@ -39,21 +51,27 @@ STATUS_COMPLETED_WITH_ERRORS = "completed_with_errors"
 @dataclass
 class TrivyImageScanResult:
     image: str
-    status: str  # completed | failed | refused
+    status: str  # completed | failed | refused | skipped
     # The image's digest, as the registry resolved it.
     digest: str = ""
     # Where the report is, relative to the worker's results location.
     report: str = ""
-    # Vulnerabilities found, by severity.
+    # Vulnerabilities found, by severity. A skipped image has those of its last scan.
     vulnerabilities: dict[str, int] = field(default_factory=dict)
     duration_seconds: float = 0.0
     # Why the scan failed.
     error: str = ""
+    # When the scan's report was saved, in ISO 8601. A skipped image has its last scan's.
+    scanned_at: str = ""
+    # The packages came from the image's saved SBOM, not from its registry.
+    from_sbom: bool = False
+    # This full scan's SBOM was saved, for later scans to use.
+    sbom_saved: bool = False
 
 
 @dataclass
 class TrivyScanResult:
-    # Failed and refused images, then completed ones, as many as fit in one payload.
+    # Failed and refused images, then completed and then skipped ones, as many as fit in one payload.
     images: list[TrivyImageScanResult] = field(default_factory=list)
     status: str = STATUS_COMPLETED
     # These count every image, listed above or not.
@@ -63,6 +81,9 @@ class TrivyScanResult:
     images_refused: int = 0
     images_omitted: int = 0
     vulnerabilities: dict[str, int] = field(default_factory=dict)
+    images_skipped: int = 0
+    # Of the completed ones, those matched from their saved SBOM.
+    images_from_sbom: int = 0
 
 
 @dataclass
@@ -99,6 +120,11 @@ class TrivyScanInput:
     parallel_scans: int = 1
     # Set by the scan itself; ``images`` are then those still to do in this pass.
     progress: TrivyScanProgress | None = None
+    # An image scanned less than this long ago is skipped. 0 scans every image.
+    rescan_after_seconds: int = 0
+    # An image scanned in full less than this long ago is scanned again from its saved
+    # SBOM. 0 scans every image in full.
+    full_scan_after_seconds: int = 0
 
 
 @dataclass
@@ -107,6 +133,22 @@ class TrivyImageScanInput:
     # The worker stops Trivy itself after this long; the activity's start-to-close
     # timeout is set above it.
     timeout_seconds: int = 900
+    # Match the image's saved SBOM with the current vulnerabilities, if there is one.
+    # An older worker ignores this and scans in full, which is slower and as good.
+    use_sbom: bool = False
+
+
+@dataclass
+class TrivyAuthorizeImagesInput:
+    images: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TrivyAuthorizeImagesResult:
+    # Only these may be reported on without a scan.
+    allowed: list[str] = field(default_factory=list)
+    # The others, and why the worker refuses each.
+    refused: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -114,3 +156,20 @@ class TrivyScanBatchResult:
     """One result for every image of a batch, in their order."""
 
     images: list[TrivyImageScanResult] = field(default_factory=list)
+
+
+@dataclass
+class TrivyRecentScansInput:
+    images: list[str] = field(default_factory=list)
+    # Skip an image whose last scan is newer. 0 skips none.
+    max_age_seconds: int = 0
+    # Use the SBOM of an image whose last full scan is newer. 0 uses none.
+    max_sbom_age_seconds: int = 0
+
+
+@dataclass
+class TrivyRecentScansResult:
+    # A result for each image to skip, if the worker may still scan it.
+    skipped: list[TrivyImageScanResult] = field(default_factory=list)
+    # The other images whose saved SBOM is recent enough.
+    use_sbom: list[str] = field(default_factory=list)

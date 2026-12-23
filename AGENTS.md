@@ -13,6 +13,7 @@ Under `src/seizu_trivy_worker_plugin/`:
 | `payloads.py` | Seizu and the worker | Workflow and activity payloads |
 | `plugin.py` | Seizu | The `WorkflowPlugin` it loads |
 | `config.py`, `settings.py` | Seizu | The form, save-time checks, workflow input, and settings |
+| `records.py`, `migrations/` | Seizu's Temporal worker | The last scan of each image: activities, and the table's Alembic revisions |
 | `workflows.py` | Seizu's Temporal worker | The Temporal workflows: the scan, and one batch of it |
 
 `SEIZU_REF` is the Seizu commit whose `reporting.workflow_plugins` the tests and
@@ -30,12 +31,19 @@ mypy read.
 - **This package does not know Trivy's version.** The worker builds the command, so
   Trivy is upgraded there alone.
 - **Durable names.** The workflow types `trivy_image_scan` and `trivy_image_scan_batch`,
-  the activity `scan_container_image` and payload fields appear in running workflows and stored
+  the activities `scan_container_image`, `trivy_find_recent_scans` and `trivy_record_scan`,
+  and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
 - **A running scan is replayed by the code that replaces this one.** Once a version is
   released, put any change to what a workflow schedules, its order or its child workflow ids
   behind `workflow.patched`. Changes before `0.1.0` needed none.
+- **Records only save work.** A scan goes on without the database. Only completed scans are
+  recorded, under the image's digest; an image named by tag is never skipped.
+- **A scan from an SBOM never puts off the next full one:** only a full scan moves
+  `full_scanned_at`. Whether there is an SBOM to use is for the worker to find out.
+- **Never edit a released revision** in `migrations/`; add one that only adds to the schema.
+  Table names start with `plugin_trivy__`, which Seizu checks.
 - **No limit on the number of images.** Every image is accounted for in its batch and in
   the totals; only the list in the result may be cut, to fit a payload. The scan keeps
   nothing else for each finished image, and continues as a new run between batches when

@@ -10,7 +10,7 @@ from typing import Any
 from reporting.workflow_plugins import ActionConfigFieldDef, WorkflowConfigError, WorkflowInputContext
 
 from seizu_trivy_worker_plugin import settings
-from seizu_trivy_worker_plugin.payloads import TrivyScanInput
+from seizu_trivy_worker_plugin.payloads import MAX_SCAN_AGE_HOURS, TrivyScanInput
 
 IMAGE_COLUMN = "image"
 _MAX_TIMEOUT_MINUTES = 24 * 60
@@ -28,19 +28,54 @@ def config_fields() -> list[ActionConfigFieldDef]:
             maximum=_MAX_TIMEOUT_MINUTES,
             description="Maximum time to download and scan one image.",
         ),
+        ActionConfigFieldDef(
+            name="rescan_after_hours",
+            label="Rescan after (hours)",
+            type="number",
+            required=False,
+            default=settings.rescan_after_hours(),
+            minimum=0,
+            maximum=MAX_SCAN_AGE_HOURS,
+            description=(
+                "Skip an image that any workflow scanned within this many hours. Keep it a few hours below the"
+                " time between runs, such as 20 for a daily run. 0 scans every image every time. Images named"
+                " by tag are always scanned."
+            ),
+        ),
+        ActionConfigFieldDef(
+            name="full_scan_after_hours",
+            label="Full scan after (hours)",
+            type="number",
+            required=False,
+            default=settings.full_scan_after_hours(),
+            minimum=0,
+            maximum=MAX_SCAN_AGE_HOURS,
+            description=(
+                "Until then, scan an image again from its saved package list (SBOM), without downloading it."
+                " That finds new vulnerabilities in the packages already listed. 0 scans every image in full."
+            ),
+        ),
     ]
+
+
+def _number_error(action_config: dict[str, Any], name: str, minimum: int, maximum: int) -> str | None:
+    value = action_config.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return f"'{name}' must be a number"
+    if not minimum <= value <= maximum:
+        return f"'{name}' must be between {minimum} and {maximum}"
+    return None
 
 
 def validate_config(action_config: dict[str, Any]) -> str | None:
     """Why a submitted config cannot be saved, or None."""
-    timeout_minutes = action_config.get("timeout_minutes")
-    if timeout_minutes is None:
-        return None
-    if not isinstance(timeout_minutes, (int, float)) or isinstance(timeout_minutes, bool):
-        return "'timeout_minutes' must be a number"
-    if not 1 <= timeout_minutes <= _MAX_TIMEOUT_MINUTES:
-        return f"'timeout_minutes' must be between 1 and {_MAX_TIMEOUT_MINUTES}"
-    return None
+    return (
+        _number_error(action_config, "timeout_minutes", 1, _MAX_TIMEOUT_MINUTES)
+        or _number_error(action_config, "rescan_after_hours", 0, MAX_SCAN_AGE_HOURS)
+        or _number_error(action_config, "full_scan_after_hours", 0, MAX_SCAN_AGE_HOURS)
+    )
 
 
 def _images(rows: list[dict[str, Any]]) -> list[str]:
@@ -55,6 +90,11 @@ def _images(rows: list[dict[str, Any]]) -> list[str]:
             )
         images[image.strip()] = None
     return list(images)
+
+
+def _seconds(action_config: dict[str, Any], name: str, default_hours: int) -> int:
+    hours = action_config.get(name)
+    return int((default_hours if hours is None else hours) * 3600)
 
 
 def build_input(context: WorkflowInputContext) -> TrivyScanInput:
@@ -75,4 +115,8 @@ def build_input(context: WorkflowInputContext) -> TrivyScanInput:
         queue_wait_seconds=settings.queue_wait_seconds(),
         retry_attempts=settings.retry_attempts(),
         parallel_scans=settings.parallel_scans(),
+        rescan_after_seconds=_seconds(context.action_config, "rescan_after_hours", settings.rescan_after_hours()),
+        full_scan_after_seconds=_seconds(
+            context.action_config, "full_scan_after_hours", settings.full_scan_after_hours()
+        ),
     )

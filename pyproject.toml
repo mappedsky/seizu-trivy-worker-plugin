@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "seizu-trivy-worker-plugin"
-version = "0.1.0"
+version = "0.2.0"
 description = "Seizu workflow plugin that scans container images with Trivy on a separate worker"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -12,6 +12,8 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 # Seizu itself is deliberately not listed: its image runs from source, with no
 # installed distribution to satisfy it. Seizu checks the plugin's `api_version`.
+# SQLAlchemy and Alembic come with Seizu. The Trivy worker installs this package too,
+# and needs neither.
 dependencies = [
     "temporalio>=1.9.0",
 ]
@@ -24,6 +26,10 @@ trivy = "seizu_trivy_worker_plugin.plugin:PLUGIN"
 
 [dependency-groups]
 dev = [
+    # What Seizu provides for `records` and `migrations`.
+    "aiosqlite",
+    "alembic>=1.18.5",
+    "sqlalchemy>=2.0,<2.1",
     "mypy",
     "pre-commit",
     # Imported by Seizu's plugin API, which the tests read as source.

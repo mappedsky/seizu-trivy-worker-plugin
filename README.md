@@ -33,6 +33,17 @@ RETURN DISTINCT {image: tag.repo_uri + '@' + image.digest} AS details
   default) and at most `WORKFLOW_QUERY_MAX_ROWS` from the query. Raise both for more
   images.
 - An image named by several rows is scanned once.
+- An image scanned within the last **Rescan after (hours)**, by any workflow, is skipped,
+  and listed with the results of that scan. Set it a few hours below the time between runs:
+  20, the default, suits a daily run. 0 scans every image. An image named by tag is always
+  scanned.
+- An image due again is scanned from the package list (SBOM) that its last full scan saved,
+  without downloading it, until **Full scan after (hours)** has passed since that scan: 160
+  by default, for a full scan each week. 0 scans every image in full. The worker scans in
+  full anyway if it has no SBOM. This needs worker `0.77.0.1`; an older one always scans in
+  full.
+- Keep reports for longer than the time between scans. A skipped image gets no new report, and cartography
+  drops the findings of one whose report is gone.
 - A failed image is recorded and the others continue. Once all have had a turn, the
   failed ones are tried again. An image the worker refuses is not.
 - If no worker answers, or the worker cannot save reports, the whole scan fails with the
@@ -54,11 +65,13 @@ an image on Seizu's and use it for both the web service and the Temporal worker:
 ```dockerfile
 FROM ghcr.io/mappedsky/seizu:<version>
 USER root
-RUN uv pip install --system seizu-trivy-worker-plugin==0.1.0
+RUN uv pip install --system seizu-trivy-worker-plugin==0.2.0
 USER seizu
 ```
 
-It needs a Seizu with workflow plugin API 1. The plugin and the worker are versioned
+It needs a Seizu whose workflow plugin API has `database_migrations`: a release after 6.0.0.
+Its Temporal worker creates the table `plugin_trivy__image_scans` in Seizu's database, for
+the last scan of each image. The Trivy worker has no access to it. The plugin and the worker are versioned
 separately: a new Trivy needs only a new worker.
 
 ## Settings
@@ -71,6 +84,8 @@ credentials and where reports go are set
 |---|---|---|
 | `TRIVY_TASK_QUEUE` | `seizu-trivy` | The Temporal task queue the Trivy worker polls. Set the same value on the worker |
 | `TRIVY_SCAN_TIMEOUT_SECONDS` | `900` | Limit for one image, unless the activity sets its own |
+| `TRIVY_RESCAN_AFTER_HOURS` | `20` | How recent a scan must be to skip its image, unless the activity sets its own. `0` skips none |
+| `TRIVY_FULL_SCAN_AFTER_HOURS` | `160` | How recent a full scan must be to scan an image from its SBOM, unless the activity sets its own. `0` scans every image in full |
 | `TRIVY_PARALLEL_SCANS` | `1` | Scans one activity hands out at once. A worker runs one at a time, so set it to the number of workers |
 | `TRIVY_QUEUE_WAIT_SECONDS` | `1800` | How long a scan waits for a free worker. The whole scan then fails, so keep it above the time other scans may hold every worker |
 | `TRIVY_SCAN_RETRY_ATTEMPTS` | `3` | Attempts for one image. The second comes at least 30 seconds after all images had their first, and the wait grows after that. A refused image is never retried |

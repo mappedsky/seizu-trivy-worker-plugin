@@ -1,5 +1,8 @@
 """The workflow plugin Seizu loads."""
 
+from collections.abc import Callable
+from typing import Any
+
 from reporting.workflow_plugins import (
     STATUS_COMPLETED,
     STATUS_COMPLETED_WITH_ERRORS,
@@ -20,6 +23,12 @@ def _temporal_workflows() -> list[type]:
     return WORKFLOWS
 
 
+def _temporal_activities() -> list[Callable[..., Any]]:
+    from seizu_trivy_worker_plugin.records import ACTIVITIES
+
+    return ACTIVITIES
+
+
 settings.validate()
 
 PLUGIN = WorkflowPlugin(
@@ -31,7 +40,7 @@ PLUGIN = WorkflowPlugin(
             description=(
                 "Scans the container images named by an earlier stage's rows for"
                 " vulnerabilities, with Trivy on the dedicated Trivy worker. Each row"
-                " needs an 'image'. Reports go to the location configured on the"
+                " needs an 'image'; one scanned recently is skipped. Reports go to the location configured on the"
                 " worker, where cartography's trivy module can read them."
             ),
             input_factory=config.build_input,
@@ -42,4 +51,6 @@ PLUGIN = WorkflowPlugin(
         )
     ],
     temporal_workflows=_temporal_workflows,
+    temporal_activities=_temporal_activities,
+    database_migrations="seizu_trivy_worker_plugin.migrations",
 )

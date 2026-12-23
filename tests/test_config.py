@@ -11,6 +11,8 @@ _SETTINGS = (
     "TRIVY_QUEUE_WAIT_SECONDS",
     "TRIVY_SCAN_RETRY_ATTEMPTS",
     "TRIVY_PARALLEL_SCANS",
+    "TRIVY_RESCAN_AFTER_HOURS",
+    "TRIVY_FULL_SCAN_AFTER_HOURS",
 )
 
 
@@ -50,7 +52,7 @@ def test_no_usable_rows_is_an_error_rather_than_an_empty_scan() -> None:
 
 
 def test_settings_reach_the_scan(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, value in zip(_SETTINGS, ("scans", "60", "70", "3", "4"), strict=True):
+    for name, value in zip(_SETTINGS, ("scans", "60", "70", "3", "4", "5", "6"), strict=True):
         monkeypatch.setenv(name, value)
     built = config.build_input(_context([{"image": "ghcr.io/acme/a:1"}]))
     assert (
@@ -59,7 +61,9 @@ def test_settings_reach_the_scan(monkeypatch: pytest.MonkeyPatch) -> None:
         built.queue_wait_seconds,
         built.retry_attempts,
         built.parallel_scans,
-    ) == ("scans", 60, 70, 3, 4)
+        built.rescan_after_seconds,
+        built.full_scan_after_seconds,
+    ) == ("scans", 60, 70, 3, 4, 5 * 3600, 6 * 3600)
 
 
 def test_the_activitys_timeout_overrides_the_setting() -> None:
@@ -75,10 +79,14 @@ def test_an_invalid_timeout_is_refused_on_save_and_on_run(value: Any) -> None:
 
 
 def test_the_form_offers_no_registry_credential_or_location() -> None:
-    assert [field.name for field in config.config_fields()] == ["timeout_minutes"]
+    assert [field.name for field in config.config_fields()] == [
+        "timeout_minutes",
+        "rescan_after_hours",
+        "full_scan_after_hours",
+    ]
 
 
-@pytest.mark.parametrize("name", _SETTINGS[1:])
+@pytest.mark.parametrize("name", _SETTINGS[1:-2])
 @pytest.mark.parametrize("value", ["0", "-1", "ten"])
 def test_an_invalid_setting_stops_startup(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
     monkeypatch.setenv(name, value)
@@ -88,5 +96,32 @@ def test_an_invalid_setting_stops_startup(monkeypatch: pytest.MonkeyPatch, name:
 
 def test_the_forms_default_timeout_is_one_it_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRIVY_SCAN_TIMEOUT_SECONDS", str(25 * 60 * 60))
-    (field,) = config.config_fields()
+    field = config.config_fields()[0]
     assert config.validate_config({"timeout_minutes": field.default}) is None
+
+
+_AGES = [("rescan_after_hours", 20), ("full_scan_after_hours", 160)]
+
+
+@pytest.mark.parametrize(("name", "default"), _AGES)
+def test_the_activity_chooses_when_to_scan_again(name: str, default: int) -> None:
+    for value, hours in [(None, default), (0, 0), (1.5, 1.5), (168, 168)]:
+        built = config.build_input(_context([{"image": "ghcr.io/acme/a:1"}], **{name: value}))
+        assert getattr(built, name.replace("hours", "seconds")) == hours * 3600
+
+
+@pytest.mark.parametrize("name", [name for name, _ in _AGES])
+@pytest.mark.parametrize("value", ["5", True, -1, 8761])
+def test_an_invalid_age_is_refused(name: str, value: Any) -> None:
+    assert name in (config.validate_config({name: value}) or "")
+
+
+@pytest.mark.parametrize("name", ["TRIVY_RESCAN_AFTER_HOURS", "TRIVY_FULL_SCAN_AFTER_HOURS"])
+@pytest.mark.parametrize(("value", "valid"), [("0", True), ("8760", True), ("-1", False), ("8761", False)])
+def test_an_age_setting_may_be_zero(monkeypatch: pytest.MonkeyPatch, name: str, value: str, valid: bool) -> None:
+    monkeypatch.setenv(name, value)
+    if valid:
+        settings.validate()
+    else:
+        with pytest.raises(ValueError, match=name):
+            settings.validate()

@@ -23,7 +23,7 @@ import asyncio
 import json
 from collections import Counter
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -94,6 +94,17 @@ def _shorten(error: str) -> str:
 
 def _incomplete(message: str) -> ApplicationError:
     return ApplicationError(message, type=SCAN_INCOMPLETE, non_retryable=True)
+
+
+def completed_at(reported: str, now: datetime) -> datetime:
+    """When a scan completed: what the Trivy worker says, but not after ``now``, as its clock may be ahead.
+
+    An older worker says nothing.
+    """
+    try:
+        return min(datetime.fromisoformat(reported), now)
+    except (ValueError, TypeError):  # not a time, or one without a time zone
+        return now
 
 
 def _raise_if_unanswered(exc: ActivityError, scan: TrivyScanInput) -> None:
@@ -317,8 +328,8 @@ class TrivyImageScanBatchWorkflow:
         try:
             await workflow.execute_activity(
                 RECORD_SCAN_ACTIVITY,
-                # An older worker does not say when it finished.
-                replace(result, scanned_at=result.scanned_at or workflow.now().isoformat()),
+                # Set here, once, so that a later attempt does not make the scan look newer.
+                replace(result, scanned_at=completed_at(result.scanned_at, workflow.now()).isoformat()),
                 start_to_close_timeout=_RECORDS_ATTEMPT_TIMEOUT,
                 schedule_to_close_timeout=_RECORDS_TIMEOUT,
             )

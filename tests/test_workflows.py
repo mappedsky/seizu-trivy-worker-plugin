@@ -35,7 +35,7 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyScanProgress,
     TrivyScanResult,
 )
-from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow, add_results, next_input
+from seizu_trivy_worker_plugin.workflows import WORKFLOWS, TrivyImageScanWorkflow, add_results, completed_at, next_input
 
 
 @pytest.fixture
@@ -47,7 +47,7 @@ async def env() -> AsyncIterator[WorkflowEnvironment]:
 class Records:
     """The record activities, over a dict instead of a database."""
 
-    def __init__(self, *recent: str, use_sbom: tuple[str, ...] = (), down: bool = False) -> None:
+    def __init__(self, *recent: str, use_sbom: tuple[str, ...] = (), down: bool = False, failures: int = 0) -> None:
         self.recent = recent
         self.use_sbom = use_sbom
         self.down = down
@@ -55,6 +55,8 @@ class Records:
         self.recorded: list[str] = []
         self.results: list[TrivyImageScanResult] = []
         self.attempts = 0
+        self.failures = failures
+        self.times: list[str] = []
         self.deletions = 0
 
     def activities(self) -> list[Callable[..., Any]]:
@@ -75,7 +77,8 @@ class Records:
         @activity.defn(name=RECORD_SCAN_ACTIVITY)
         async def record(result: TrivyImageScanResult) -> None:
             self.attempts += 1
-            if self.down:
+            self.times.append(result.scanned_at)
+            if self.down or self.attempts <= self.failures:
                 raise ConnectionError("no database")
             self.recorded.append(result.image)
             self.results.append(result)
@@ -385,6 +388,34 @@ async def test_a_database_that_fails_while_scanning_is_waited_for_once(
     assert (result.status, result.images_completed) == ("completed", 30)
     # The first image's, tried again within its limit.
     assert 1 <= records.attempts <= 3
+
+
+async def test_every_attempt_to_record_a_scan_has_the_same_time(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        # A clock that is ahead.
+        scanned_at = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        return TrivyImageScanResult(image=scan.image, status="completed", scanned_at=scanned_at)
+
+    records = Records(failures=2)
+    await _scan(env, ["a"], scanner, records)
+    assert records.attempts == 3
+    assert len(set(records.times)) == 1
+    assert datetime.fromisoformat(records.times[0]) <= datetime.now(UTC)
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ("2026-01-02T03:00:00+00:00", "2026-01-02T03:00:00+00:00"),
+        ("2026-01-02T05:00:00+00:00", "2026-01-02T04:00:00+00:00"),
+        ("", "2026-01-02T04:00:00+00:00"),
+        ("soon", "2026-01-02T04:00:00+00:00"),
+        ("2026-01-02T03:00:00", "2026-01-02T04:00:00+00:00"),
+    ],
+)
+def test_a_scan_never_completes_in_the_future(reported: str, expected: str) -> None:
+    assert completed_at(reported, datetime(2026, 1, 2, 4, tzinfo=UTC)).isoformat() == expected
 
 
 async def test_a_scan_is_recorded_with_when_it_completed(env: WorkflowEnvironment) -> None:

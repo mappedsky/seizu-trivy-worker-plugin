@@ -104,8 +104,8 @@ async def record_scan(result: TrivyImageScanResult) -> None:
 
     An older scan that is recorded late changes neither the findings nor the times of a newer one.
     """
-    # The Trivy worker's clock may be ahead of this one.
-    scanned_at = min(datetime.fromisoformat(result.scanned_at), datetime.now(UTC))
+    # As the workflow set it. Not compared with this clock: every attempt must record the same time.
+    scanned_at = datetime.fromisoformat(result.scanned_at)
     insertion = insert(image_scans).values(
         digest=result.digest,
         image=result.image,

@@ -135,13 +135,6 @@ async def test_recording_a_scan_again_does_not_make_it_newer(database: AsyncEngi
     assert await _find(2, 0) == ([], [])
 
 
-async def test_a_clock_ahead_of_seizus_does_not_put_off_the_next_scan(database: AsyncEngine) -> None:
-    await record_scan(_completed(A, scanned_at=_ago(-48)))
-    await _find(1, 0)
-    row = await _record(database)
-    assert row.scanned_at.replace(tzinfo=UTC) <= datetime.now(UTC)
-
-
 async def test_a_full_scan_whose_sbom_was_not_saved_offers_none(database: AsyncEngine) -> None:
     await record_scan(_completed(A, sbom_saved=False))
     assert await _find(0, 160) == ([], [])

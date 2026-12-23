@@ -1,10 +1,11 @@
-"""The last completed scan of each image, in Seizu's database.
+"""The last completed scan of each image, and how the last attempt ended, in Seizu's database.
 
 These activities run in Seizu's Temporal worker, which has the database. The Trivy
 worker has no access to it.
 
-A scan is recorded under the image's digest, as its report is. Failed and refused
-images are not recorded, so the next run tries them again.
+A scan is recorded under the image's digest, as its report is. A failed or refused attempt
+changes only ``status``, ``last_attempted_at`` and ``image``, never what says when an image was
+scanned, so the next run tries it again.
 """
 
 import re
@@ -21,12 +22,15 @@ from temporalio import activity
 from seizu_trivy_worker_plugin.payloads import (
     DELETE_OLD_RECORDS_ACTIVITY,
     FIND_RECENT_SCANS_ACTIVITY,
+    IMAGE_COMPLETED,
     IMAGE_SKIPPED,
     MAX_SCAN_AGE_HOURS,
+    RECORD_ATTEMPT_ACTIVITY,
     RECORD_SCAN_ACTIVITY,
     TrivyImageScanResult,
     TrivyRecentScansInput,
     TrivyRecentScansResult,
+    TrivyRecordAttemptInput,
 )
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -40,12 +44,16 @@ image_scans = sa.Table(
     sa.MetaData(),
     sa.Column("digest", sa.String(71), primary_key=True),
     sa.Column("image", sa.Text, nullable=False),
-    sa.Column("report", sa.Text, nullable=False),
-    sa.Column("vulnerabilities", sa.JSON, nullable=False),
-    sa.Column("duration_seconds", sa.Float, nullable=False),
-    sa.Column("scanned_at", sa.DateTime(timezone=True), nullable=False),
+    # Of the last completed scan. None if there is no record of one.
+    sa.Column("report", sa.Text, nullable=True),
+    sa.Column("vulnerabilities", sa.JSON, nullable=True),
+    sa.Column("duration_seconds", sa.Float, nullable=True),
+    sa.Column("scanned_at", sa.DateTime(timezone=True), nullable=True),
     # The last scan that read the image itself and saved its SBOM. None if there is no record of one.
     sa.Column("full_scanned_at", sa.DateTime(timezone=True), nullable=True),
+    # How the last attempt ended: completed, failed or refused. Says nothing about whether to scan again.
+    sa.Column("status", sa.String(16), nullable=False),
+    sa.Column("last_attempted_at", sa.DateTime(timezone=True), nullable=False),
 )
 
 
@@ -102,41 +110,63 @@ async def find_recent_scans(request: TrivyRecentScansInput) -> TrivyRecentScansR
 
 @activity.defn(name=RECORD_SCAN_ACTIVITY)
 async def record_scan(result: TrivyImageScanResult) -> None:
-    """Record a completed scan, by when it completed: ``scanned_at``, not when this runs.
+    """Record a completed scan, for a workflow that started before attempts were recorded."""
+    await record_attempt(TrivyRecordAttemptInput(result=result, attempted_at=result.scanned_at))
 
-    An older scan that is recorded late changes neither the findings nor the times of a newer one.
+
+@activity.defn(name=RECORD_ATTEMPT_ACTIVITY)
+async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
+    """Record how an attempt ended, and a completed scan by when it completed: ``scanned_at``, not when this runs.
+
+    One that is recorded late changes nothing that a newer one said. A failed or refused image
+    that is not named by digest is not recorded.
     """
-    # As the workflow set it. Not compared with this clock: every attempt must record the same time.
-    scanned_at = datetime.fromisoformat(result.scanned_at)
-    insertion = insert(image_scans).values(
-        digest=result.digest,
-        image=result.image,
-        report=result.report,
-        vulnerabilities=result.vulnerabilities,
-        duration_seconds=result.duration_seconds,
-        scanned_at=scanned_at,
-        full_scanned_at=scanned_at if result.sbom_saved and not result.from_sbom else None,
-    )
-    old, new = image_scans.c, insertion.excluded
-    is_newer = new.scanned_at >= old.scanned_at
-    values: dict[str, sa.ColumnElement[Any]] = {
-        name: sa.case((is_newer, new[name]), else_=old[name])
-        for name in ("image", "report", "vulnerabilities", "duration_seconds", "scanned_at")
+    result = attempt.result
+    digest = result.digest or _digest(result.image)
+    if digest is None:
+        return
+    # The times are as the workflow set them. Not compared with this clock: every try must record the same.
+    values: dict[str, Any] = {
+        "digest": digest,
+        "image": result.image,
+        "status": result.status,
+        "last_attempted_at": datetime.fromisoformat(attempt.attempted_at),
     }
-    # On its own: the older of two overlapping scans can be the only full one.
-    is_newer_full = sa.or_(old.full_scanned_at.is_(None), new.full_scanned_at > old.full_scanned_at)
-    values["full_scanned_at"] = sa.case((is_newer_full, new.full_scanned_at), else_=old.full_scanned_at)
+    completed = result.status == IMAGE_COMPLETED
+    if completed:
+        scanned_at = datetime.fromisoformat(result.scanned_at)
+        values |= {
+            "report": result.report,
+            "vulnerabilities": result.vulnerabilities,
+            "duration_seconds": result.duration_seconds,
+            "scanned_at": scanned_at,
+            "full_scanned_at": scanned_at if result.sbom_saved and not result.from_sbom else None,
+        }
+    insertion = insert(image_scans).values(values)
+    old, new = image_scans.c, insertion.excluded
+
+    def replaced(is_newer: sa.ColumnElement[bool], *names: str) -> dict[str, sa.ColumnElement[Any]]:
+        return {name: sa.case((is_newer, new[name]), else_=old[name]) for name in names}
+
+    changes = replaced(new.last_attempted_at >= old.last_attempted_at, "image", "status", "last_attempted_at")
+    if completed:
+        # On their own: attempts are timed by another clock than scans, and the older of two
+        # overlapping scans can be the only full one.
+        is_newer_scan = sa.or_(old.scanned_at.is_(None), new.scanned_at >= old.scanned_at)
+        changes |= replaced(is_newer_scan, "report", "vulnerabilities", "duration_seconds", "scanned_at")
+        is_newer_full = sa.or_(old.full_scanned_at.is_(None), new.full_scanned_at > old.full_scanned_at)
+        changes |= replaced(is_newer_full, "full_scanned_at")
     async with database_transaction() as connection:
-        await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=values))
-        await _queue_for_graph(connection, [result.digest])
+        await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=changes))
+        await _queue_for_graph(connection, [digest])
 
 
 @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
 async def delete_old_records() -> None:
-    """Delete records too old for any activity to use, up to a limit."""
+    """Delete records of images nothing has tried to scan for longer than any activity asks about, up to a limit."""
     expired = (
         sa.select(image_scans.c.digest)
-        .where(image_scans.c.scanned_at < datetime.now(UTC) - timedelta(hours=MAX_SCAN_AGE_HOURS))
+        .where(image_scans.c.last_attempted_at < datetime.now(UTC) - timedelta(hours=MAX_SCAN_AGE_HOURS))
         .limit(_MAX_DELETED)
         # Wait for no other scan: one that holds a record is replacing or deleting it.
         .with_for_update(skip_locked=True)
@@ -154,32 +184,48 @@ async def _queue_for_graph(connection: AsyncConnection, digests: Sequence[str]) 
 
 
 def _iso(time: datetime | None) -> str | None:
-    return time.astimezone(UTC).isoformat() if time else None
+    if time is None:
+        return None
+    # PostgreSQL gives the time zone. SQLite, in the tests, has none and keeps UTC.
+    return (time if time.tzinfo else time.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
 
 
 async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
     """The records of these images, or of all, as :data:`seizu_trivy_worker_plugin.graph.IMAGE_SCANS` has them."""
     columns = image_scans.c
     query = sa.select(
-        columns.digest, columns.image, columns.vulnerabilities, columns.scanned_at, columns.full_scanned_at
+        columns.digest,
+        columns.image,
+        columns.status,
+        columns.last_attempted_at,
+        columns.vulnerabilities,
+        columns.scanned_at,
+        columns.full_scanned_at,
     )
     if digests is not None:
         query = query.where(columns.digest.in_(digests))
     async with database_transaction() as connection:
         rows = (await connection.execute(query)).all()
-    scans = []
-    for row in rows:
-        counts = {severity.lower(): count for severity, count in row.vulnerabilities.items()}
-        scans.append(
-            {
-                "digest": row.digest,
-                "image": row.image,
-                "scanned_at": _iso(row.scanned_at),
-                "full_scanned_at": _iso(row.full_scanned_at),
-                **{severity: counts.get(severity, 0) for severity in _SEVERITIES},
-            }
-        )
-    return scans
+    return [
+        {
+            "digest": row.digest,
+            "image": row.image,
+            "status": row.status,
+            "last_attempted_at": _iso(row.last_attempted_at),
+            "scanned_at": _iso(row.scanned_at),
+            "full_scanned_at": _iso(row.full_scanned_at),
+            **_counts(row.vulnerabilities if row.scanned_at else None),
+        }
+        for row in rows
+    ]
 
 
-ACTIVITIES: list[Callable[..., Any]] = [find_recent_scans, record_scan, delete_old_records]
+def _counts(vulnerabilities: dict[str, int] | None) -> dict[str, int | None]:
+    """The number of each severity: 0 if a scan found none, None without a completed scan."""
+    if vulnerabilities is None:
+        return dict.fromkeys(_SEVERITIES)
+    found = {severity.lower(): count for severity, count in vulnerabilities.items()}
+    return {severity: found.get(severity, 0) for severity in _SEVERITIES}
+
+
+ACTIVITIES: list[Callable[..., Any]] = [find_recent_scans, record_scan, record_attempt, delete_old_records]

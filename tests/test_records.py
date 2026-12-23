@@ -13,12 +13,18 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from seizu_trivy_worker_plugin import records
 from seizu_trivy_worker_plugin.graph import IMAGE_SCANS
-from seizu_trivy_worker_plugin.payloads import MAX_SCAN_AGE_HOURS, TrivyImageScanResult, TrivyRecentScansInput
+from seizu_trivy_worker_plugin.payloads import (
+    MAX_SCAN_AGE_HOURS,
+    TrivyImageScanResult,
+    TrivyRecentScansInput,
+    TrivyRecordAttemptInput,
+)
 from seizu_trivy_worker_plugin.plugin import PLUGIN
 from seizu_trivy_worker_plugin.records import (
     delete_old_records,
     find_recent_scans,
     image_scans,
+    record_attempt,
     record_scan,
 )
 
@@ -37,10 +43,11 @@ async def _enqueue(connection: AsyncConnection, plugin: str, dataset: str, keys:
     queued.append((plugin, dataset, list(keys)))
 
 
-def _migrate(connection: sa.Connection) -> None:
-    migration = importlib.import_module("seizu_trivy_worker_plugin.migrations.0001_image_scans")
-    with Operations.context(MigrationContext.configure(connection)):
-        migration.upgrade()
+def _migrate(connection: sa.Connection, *names: str) -> None:
+    for name in names or ("0001_image_scans", "0002_last_attempts"):
+        migration = importlib.import_module(f"seizu_trivy_worker_plugin.migrations.{name}")
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +88,10 @@ async def _age(engine: AsyncEngine, digest: str, hours: float) -> None:
         await connection.execute(
             sa.update(image_scans)
             .where(image_scans.c.digest == digest)
-            .values(scanned_at=datetime.now(UTC) - timedelta(hours=hours))
+            .values(
+                scanned_at=datetime.now(UTC) - timedelta(hours=hours),
+                last_attempted_at=datetime.now(UTC) - timedelta(hours=hours),
+            )
         )
 
 
@@ -234,8 +244,88 @@ async def test_graph_sync_reads_what_the_dataset_declares(database: AsyncEngine)
     assert set(scan) == set(IMAGE_SCANS.properties)
     assert (scan["digest"], scan["image"]) == (A, A_IMAGE)
     assert [scan[name] for name in ("critical", "high", "medium", "low", "unknown")] == [1, 0, 0, 4, 0]
-    assert datetime.fromisoformat(scan["scanned_at"]).tzinfo is not None
+    assert scan["status"] == "completed" and scan["last_attempted_at"] == scan["scanned_at"]
+    assert abs(datetime.now(UTC) - datetime.fromisoformat(scan["scanned_at"])) < timedelta(minutes=5)
     assert scan["full_scanned_at"] == scan["scanned_at"]
     scans = {scan["digest"]: scan for scan in await IMAGE_SCANS.read(None)}
     assert set(scans) == {A, B} and scans[B]["full_scanned_at"] is None
     assert await IMAGE_SCANS.read(["sha256:" + "c" * 64]) == []
+
+
+async def _attempt(status: str, hours_ago: float, image: str = A_IMAGE) -> None:
+    result = TrivyImageScanResult(image=image, status=status, error="secret.internal refused")
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+
+
+async def test_a_failed_attempt_keeps_the_last_scan_and_does_not_decide_what_is_skipped(database: AsyncEngine) -> None:
+    await record_scan(_completed(A, scanned_at=_ago(30)))
+    before = await _record(database)
+    await _attempt("failed", 1)
+    row = await _record(database)
+    assert (row.status, row.last_attempted_at > before.last_attempted_at) == ("failed", True)
+    assert (row.scanned_at, row.full_scanned_at, row.vulnerabilities, row.report) == (
+        before.scanned_at,
+        before.full_scanned_at,
+        before.vulnerabilities,
+        before.report,
+    )
+    # Due by its last completed scan, and still skipped if that is recent enough.
+    assert await _find(20, 160) == ([], [A_IMAGE])
+    assert await _find(48, 160) == ([A_IMAGE], [])
+
+
+async def test_an_image_never_scanned_successfully_is_kept_and_always_due(database: AsyncEngine) -> None:
+    await _attempt("refused", 1)
+    assert await _find(MAX_SCAN_AGE_HOURS, MAX_SCAN_AGE_HOURS) == ([], [])
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["status"], node["scanned_at"], node["full_scanned_at"]) == ("refused", None, None)
+    assert [node[name] for name in ("critical", "high", "medium", "low", "unknown")] == [None] * 5
+    assert "secret.internal" not in str(node)
+    # Its first completed scan fills in the rest, whatever the Trivy worker's clock says.
+    result = _completed(A, scanned_at=_ago(2))
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(0)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["status"], node["high"], node["low"]) == ("completed", 2, 0)
+    assert await _find(20, 160) == ([A_IMAGE], [])
+
+
+async def test_an_older_attempt_recorded_late_does_not_replace_a_newer_status(database: AsyncEngine) -> None:
+    await _attempt("failed", 1)
+    await _attempt("refused", 3, image=f"mirror.example.com/app@{A}")
+    row = await _record(database)
+    assert (row.status, row.image) == ("failed", A_IMAGE)
+    # A scan that completed before the failure is still the last scan.
+    await record_scan(_completed(A, scanned_at=_ago(2)))
+    row = await _record(database)
+    assert (row.status, row.vulnerabilities) == ("failed", {"HIGH": 2})
+
+
+async def test_a_failed_image_named_by_tag_is_not_recorded(database: AsyncEngine) -> None:
+    await _attempt("failed", 1, image="ghcr.io/acme/app:latest")
+    assert await IMAGE_SCANS.read(None) == [] and queued == []
+
+
+async def test_records_are_deleted_by_their_last_attempt(database: AsyncEngine) -> None:
+    await _attempt("failed", MAX_SCAN_AGE_HOURS + 1)
+    await record_scan(_completed(B, scanned_at=_ago(MAX_SCAN_AGE_HOURS + 1)))
+    await _attempt("failed", 1, image=f"ghcr.io/acme/app@{B}")
+    await delete_old_records()
+    assert [node["digest"] for node in await IMAGE_SCANS.read(None)] == [B]
+
+
+async def test_scans_recorded_before_attempts_were_are_completed_ones(tmp_path: Path) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    insertion = sa.text(
+        "INSERT INTO plugin_trivy__image_scans (digest, image, report, vulnerabilities, duration_seconds, scanned_at)"
+        " VALUES (:digest, 'app', 'r', '{}', 1, :time)"
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(_migrate, "0001_image_scans")
+        await connection.execute(insertion, {"digest": A, "time": "2026-01-02 03:04:05.000000"})
+        await connection.run_sync(_migrate, "0002_last_attempts")
+        # A worker of the previous version, during an upgrade.
+        await connection.execute(insertion, {"digest": B, "time": "2026-01-02 03:04:05.000000"})
+        rows = {row.digest: row for row in await connection.execute(sa.select(image_scans))}
+    await engine.dispose()
+    assert (rows[A].status, rows[B].status) == ("completed", "completed")
+    assert rows[A].last_attempted_at == rows[A].scanned_at

@@ -13,7 +13,7 @@ Under `src/seizu_trivy_worker_plugin/`:
 | `payloads.py` | Seizu and the worker | Workflow and activity payloads |
 | `plugin.py` | Seizu | The `WorkflowPlugin` it loads |
 | `config.py`, `settings.py` | Seizu | The form, save-time checks, workflow input, and settings |
-| `records.py`, `migrations/` | Seizu's Temporal worker | The last scan of each image: activities, and the table's Alembic revisions |
+| `records.py`, `migrations/` | Seizu's Temporal worker | The last scan and attempt of each image: activities, and the table's Alembic revisions |
 | `graph.py` | Seizu | What graph sync may copy into the graph from the records |
 | `workflows.py` | Seizu's Temporal worker | The Temporal workflows: the scan, and one batch of it |
 
@@ -33,7 +33,7 @@ mypy read.
   Trivy is upgraded there alone.
 - **Durable names.** The workflow types `trivy_image_scan` and `trivy_image_scan_batch`,
   the activities `scan_container_image`, `authorize_container_images`, `trivy_find_recent_scans`,
-  `trivy_record_scan` and `trivy_delete_old_records`,
+  `trivy_record_scan`, `trivy_record_attempt` and `trivy_delete_old_records`,
   and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
   new activity name (see `payloads.py`).
@@ -44,8 +44,10 @@ mypy read.
   match by digest alone, in every registry. An image it does not answer for is scanned.
 - **Records only save work.** A scan goes on without the database, and after one failure the rest
   of the batch does not wait for it. A record moves forward only, by when a scan completed, not
-  when it was recorded. Only completed scans are
-  recorded, under the image's digest; an image named by tag is never skipped.
+  when it was recorded. Records are under the image's digest; an image named by tag is never skipped.
+- **`status` never decides what is skipped:** only `scanned_at` does, which a failed or refused
+  attempt must not change. Attempts are ordered by the workflow's clock, scans by when they
+  completed on the Trivy worker's.
 - **A scan from an SBOM never puts off the next full one:** only a full scan
   whose SBOM was saved moves `full_scanned_at`. Whether it is still usable is for the worker to
   find out.
@@ -53,7 +55,7 @@ mypy read.
   Table names start with `plugin_trivy__`, which Seizu checks.
 - **Every write to a record calls `_queue_for_graph` in its transaction.** What is copied is in
   `IMAGE_SCANS`, whose `synced` text an admin agrees to: state every property there. Never add
-  where reports are kept. Its names are durable.
+  where reports are kept or why a scan failed. Its names are durable.
 - **No limit on the number of images.** Every image is accounted for in its batch and in
   the totals; only the list in the result may be cut, to fit a payload. The scan keeps
   nothing else for each finished image, and continues as a new run between batches when

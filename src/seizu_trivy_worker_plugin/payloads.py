@@ -17,6 +17,8 @@ AUTHORIZE_IMAGES_ACTIVITY = "authorize_container_images"
 # These run in Seizu's Temporal worker, not the Trivy worker.
 FIND_RECENT_SCANS_ACTIVITY = "trivy_find_recent_scans"
 RECORD_SCAN_ACTIVITY = "trivy_record_scan"
+# Failed and refused images too, which a worker without this activity must not take for completed.
+RECORD_ATTEMPT_ACTIVITY = "trivy_record_attempt"
 DELETE_OLD_RECORDS_ACTIVITY = "trivy_delete_old_records"
 
 # The longest an activity may go without a scan, or a full scan, of an image. Records of
@@ -156,6 +158,14 @@ class TrivyScanBatchResult:
     """One result for every image of a batch, in their order."""
 
     images: list[TrivyImageScanResult] = field(default_factory=list)
+
+
+@dataclass
+class TrivyRecordAttemptInput:
+    # Completed, failed or refused.
+    result: TrivyImageScanResult
+    # When the attempt ended, in ISO 8601, by the clock that times every attempt.
+    attempted_at: str
 
 
 @dataclass

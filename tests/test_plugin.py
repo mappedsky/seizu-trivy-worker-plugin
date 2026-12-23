@@ -34,19 +34,22 @@ def test_the_activities_are_registered_under_the_names_the_workflow_calls() -> N
     assert names == [
         payloads.FIND_RECENT_SCANS_ACTIVITY,
         payloads.RECORD_SCAN_ACTIVITY,
+        payloads.RECORD_ATTEMPT_ACTIVITY,
         payloads.DELETE_OLD_RECORDS_ACTIVITY,
     ]
 
 
 def test_the_migrations_package_is_installed() -> None:
     assert PLUGIN.database_migrations is not None
-    assert (importlib.resources.files(PLUGIN.database_migrations) / "0001_image_scans.py").is_file()
+    package = importlib.resources.files(PLUGIN.database_migrations)
+    assert all((package / name).is_file() for name in ("0001_image_scans.py", "0002_last_attempts.py"))
 
 
 def test_durable_names() -> None:
     assert payloads.SCAN_IMAGE_ACTIVITY == "scan_container_image"
     assert payloads.FIND_RECENT_SCANS_ACTIVITY == "trivy_find_recent_scans"
     assert payloads.RECORD_SCAN_ACTIVITY == "trivy_record_scan"
+    assert payloads.RECORD_ATTEMPT_ACTIVITY == "trivy_record_attempt"
     assert payloads.TrivyScanInput(scheduled_query_id="").activity_task_queue == "seizu-trivy"
 
 

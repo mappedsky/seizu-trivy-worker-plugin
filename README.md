@@ -57,9 +57,11 @@ own results, failed ones first. A list too long for one Temporal payload is cut,
 `images_omitted` says by how many. Their reports are saved all the same.
 
 With Seizu's graph sync, an admin can enable the **Image scans** dataset, which adds a
-`SeizuTrivyImageScan` node for the last completed scan of each image: `digest`, `image`,
-`scanned_at`, `full_scanned_at`, and the number of vulnerabilities as `critical`, `high`,
-`medium`, `low` and `unknown`. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
+`SeizuTrivyImageScan` node for each image: `digest` and `image`; how the last attempt to scan it
+ended, as `status` (`completed`, `failed` or `refused`) and `last_attempted_at`; and of its last
+completed scan, `scanned_at`, `full_scanned_at`, and the number of vulnerabilities as `critical`,
+`high`, `medium`, `low` and `unknown`. An image never scanned successfully has none of the last
+group. A failed or refused image is there only if it is named by digest. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
 its digest. A restricted graph user needs grants for these.
 
 To load the results into the graph, run cartography's `trivy` module after the scan,
@@ -81,7 +83,7 @@ USER seizu
 It needs a Seizu whose workflow plugin API has `GraphSyncDataset`: a release after 6.0.0. An older
 one does not start with it.
 Its Temporal worker creates the table `plugin_trivy__image_scans` in Seizu's database, for
-the last scan of each image. The Trivy worker has no access to it. The plugin and the worker are versioned
+the last scan of each image and how the last attempt ended. The Trivy worker has no access to it. The plugin and the worker are versioned
 separately: a new Trivy needs only a new worker.
 
 ## Settings

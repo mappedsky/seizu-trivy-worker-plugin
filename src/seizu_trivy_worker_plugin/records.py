@@ -4,8 +4,8 @@ These activities run in Seizu's Temporal worker, which has the database. The Tri
 worker has no access to it.
 
 A scan is recorded under the image's digest, as its report is. A failed or refused attempt
-changes only ``status``, ``last_attempted_at`` and ``image``, never what says when an image was
-scanned, so the next run tries it again.
+changes only ``status``, ``reason``, ``last_attempted_at``, ``image`` and
+``requested_platform``, never what says when an image was scanned, so the next run tries it again.
 """
 
 import re
@@ -27,15 +27,20 @@ from seizu_trivy_worker_plugin.payloads import (
     MAX_SCAN_AGE_HOURS,
     RECORD_ATTEMPT_ACTIVITY,
     RECORD_SCAN_ACTIVITY,
+    ScanReason,
     TrivyImageScanResult,
     TrivyRecentScansInput,
     TrivyRecentScansResult,
     TrivyRecordAttemptInput,
+    known_reason,
 )
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # Records deleted at once. The next scan deletes more.
 _MAX_DELETED = 5000
+# How long an index's missing platform stays recorded once nothing asks for it. Above the time a
+# scan takes, in which another platform of the index can complete long after the refusal.
+_REFUSAL_KEPT = timedelta(days=7)
 _SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 
 # Matches the revisions in ``migrations``.
@@ -54,11 +59,15 @@ image_scans = sa.Table(
     # How the last attempt ended: completed, failed or refused. Says nothing about whether to scan again.
     sa.Column("status", sa.String(16), nullable=False),
     sa.Column("last_attempted_at", sa.DateTime(timezone=True), nullable=False),
+    # Why that attempt failed or was refused, as a ScanReason. None if it completed, or that is not known.
+    sa.Column("reason", sa.String(32), nullable=True),
+    # The platform asked for with ``image``. None if none was, or that is not known.
+    sa.Column("requested_platform", sa.Text, nullable=True),
 )
 
 
 def _digest(image: str) -> str | None:
-    """The digest ``image`` is named by. None for a tag, which can move to another image."""
+    """The digest ``image`` is named by, which can be that of a multi-platform index. None for a tag."""
     digest = image.rpartition("@")[2]
     return digest if _DIGEST_RE.fullmatch(digest) else None
 
@@ -72,6 +81,7 @@ def _within(column: sa.Column[Any], now: datetime, seconds: int) -> sa.ColumnEle
 async def find_recent_scans(request: TrivyRecentScansInput) -> TrivyRecentScansResult:
     """Which images to skip, with their last scan's findings, and which to scan from their SBOM.
 
+    Only images named by digest have an answer. One that has was scanned, so it is one platform's.
     A digest matches in every registry. Whether an image may be scanned at all is for the
     Trivy worker to say, before its findings are used.
     """
@@ -119,10 +129,11 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
     """Record how an attempt ended, and a completed scan by when it completed: ``scanned_at``, not when this runs.
 
     One that is recorded late changes nothing that a newer one said. A failed or refused image
-    that is not named by digest is not recorded.
+    whose digest is not known is not recorded.
     """
     result = attempt.result
-    digest = result.digest or _digest(result.image)
+    named = _digest(result.image)
+    digest = result.digest or named
     if digest is None:
         return
     # The times are as the workflow set them. Not compared with this clock: every try must record the same.
@@ -131,6 +142,8 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         "image": result.image,
         "status": result.status,
         "last_attempted_at": datetime.fromisoformat(attempt.attempted_at),
+        "reason": known_reason(result.reason) or None,
+        "requested_platform": attempt.requested_platform or None,
     }
     completed = result.status == IMAGE_COMPLETED
     if completed:
@@ -148,7 +161,8 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
     def replaced(is_newer: sa.ColumnElement[bool], *names: str) -> dict[str, sa.ColumnElement[Any]]:
         return {name: sa.case((is_newer, new[name]), else_=old[name]) for name in names}
 
-    changes = replaced(new.last_attempted_at >= old.last_attempted_at, "image", "status", "last_attempted_at")
+    is_newer = new.last_attempted_at >= old.last_attempted_at
+    changes = replaced(is_newer, "image", "requested_platform", "status", "reason", "last_attempted_at")
     if completed:
         # On their own: attempts are timed by another clock than scans, and the older of two
         # overlapping scans can be the only full one.
@@ -158,7 +172,22 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         changes |= replaced(is_newer_full, "full_scanned_at")
     async with database_transaction() as connection:
         await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=changes))
-        await _queue_for_graph(connection, [digest])
+        changed = [digest]
+        if named and named != digest:
+            # The digest of a multi-platform index, recorded when no platform could be chosen. The
+            # platform's image has a record of its own now, but another platform may still be missing.
+            attempted_at = values["last_attempted_at"]
+            is_missing_platform = old.reason.is_not_distinct_from(ScanReason.PLATFORM_NOT_AVAILABLE.value)
+            obsolete = sa.case(
+                (is_missing_platform, old.last_attempted_at < attempted_at - _REFUSAL_KEPT),
+                else_=old.last_attempted_at <= attempted_at,
+            )
+            changed += await connection.scalars(
+                sa.delete(image_scans)
+                .where(old.digest == named, old.scanned_at.is_(None), obsolete)
+                .returning(old.digest)
+            )
+        await _queue_for_graph(connection, changed)
 
 
 @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)
@@ -196,7 +225,9 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
     query = sa.select(
         columns.digest,
         columns.image,
+        columns.requested_platform,
         columns.status,
+        columns.reason,
         columns.last_attempted_at,
         columns.vulnerabilities,
         columns.scanned_at,
@@ -210,7 +241,10 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
         {
             "digest": row.digest,
             "image": row.image,
+            "requested_platform": row.requested_platform,
             "status": row.status,
+            # A version without this column can have recorded the scan that completed.
+            "reason": None if row.status == IMAGE_COMPLETED else row.reason,
             "last_attempted_at": _iso(row.last_attempted_at),
             "scanned_at": _iso(row.scanned_at),
             "full_scanned_at": _iso(row.full_scanned_at),

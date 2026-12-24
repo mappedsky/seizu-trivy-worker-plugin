@@ -26,17 +26,19 @@ MATCH (tag:AWSECRRepositoryImage)-[:IMAGE]->(image:Image)
 RETURN DISTINCT {image: tag.repo_uri + '@' + image.digest} AS details
 ```
 
-- **Name images by the digest of one platform**, as above. The worker refuses a
-  multi-platform image, whether named by a tag or by the digest of its index:
-  cartography attaches findings to the image of one platform.
+- **An image can be named by a tag or a digest.** The worker first looks up which image that is
+  now, and the scan, its report and its record go by that image's digest.
+- **Of a multi-platform image, one platform is scanned:** the row's `platform`, such as
+  `linux/arm64`, or the worker's default (`linux/amd64`) without one. An image that lacks the
+  platform asked for is refused. This needs worker `0.77.0.2`; an older one refuses every
+  multi-platform image.
 - Seizu passes at most `TEMPORAL_WORKFLOW_MAX_RESULT_ROWS` rows to the activity (200 by
   default) and at most `WORKFLOW_QUERY_MAX_ROWS` from the query. Raise both for more
   images.
-- An image named by several rows is scanned once.
+- An image named by several rows is scanned once for each platform they name.
 - An image scanned within the last **Rescan after (hours)**, by any workflow, is skipped,
   and listed with the results of that scan. Set it a few hours below the time between runs:
-  20, the default, suits a daily run. 0 scans every image. An image named by tag is always
-  scanned.
+  20, the default, suits a daily run. 0 scans every image.
 - The Trivy worker is asked first whether it may still scan a skipped image, so it must be
   running even when every image is skipped. An image it refuses shows no earlier results.
 - An image due again is scanned from the package list (SBOM) that its last full scan saved,
@@ -58,11 +60,26 @@ own results, failed ones first. A list too long for one Temporal payload is cut,
 
 With Seizu's graph sync, an admin can enable the **Image scans** dataset, which adds a
 `SeizuTrivyImageScan` node for each image: `digest` and `image`; how the last attempt to scan it
-ended, as `status` (`completed`, `failed` or `refused`) and `last_attempted_at`; and of its last
+ended, as `status` (`completed`, `failed` or `refused`), `reason` and `last_attempted_at`; and of its last
 completed scan, `scanned_at`, `full_scanned_at`, and the number of vulnerabilities as `critical`,
 `high`, `medium`, `low` and `unknown`. An image never scanned successfully has none of the last
-group. A failed or refused image is there only if it is named by digest. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
+group. A failed or refused image is there only if its digest is known, which a tag's is not when
+its registry is not allowed or did not answer. `image` is the name that was asked for, and `requested_platform` the platform asked for with it, if any. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
 its digest. A restricted graph user needs grants for these.
+
+`reason`, here and in the activity's output, is one of:
+
+| `reason` | `status` | Meaning |
+|---|---|---|
+| `registry_not_allowed` | `refused` | The image's registry is not in the worker's `TRIVY_ALLOWED_REGISTRIES` |
+| `platform_not_available` | `refused` | The image has none for the platform asked for |
+| `invalid_reference` | `refused` | The row's `image` or `platform` is malformed |
+| `image_too_large`, `report_too_large` | `refused` | Over a size limit of the worker |
+| `lookup_failed` | `failed` | The registry did not say which image the name stands for: it may not exist, need credentials or be unavailable |
+| `timed_out` | `failed` | The scan took longer than its limit |
+| `scan_failed` | `failed` | Anything else, which `error` in the output describes |
+
+It is missing when a worker older than `0.77.0.2` refused the image.
 
 To load the results into the graph, run cartography's `trivy` module after the scan,
 on the same location: [the worker's README](https://github.com/mappedsky/seizu-trivy-worker#where-reports-go)
@@ -76,7 +93,7 @@ an image on Seizu's and use it for both the web service and the Temporal worker:
 ```dockerfile
 FROM ghcr.io/mappedsky/seizu:<version>
 USER root
-RUN uv pip install --system seizu-trivy-worker-plugin==0.3.0
+RUN uv pip install --system seizu-trivy-worker-plugin==0.4.0
 USER seizu
 ```
 

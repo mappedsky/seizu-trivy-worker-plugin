@@ -1,6 +1,7 @@
 import importlib
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from seizu_trivy_worker_plugin import records
 from seizu_trivy_worker_plugin.graph import IMAGE_SCANS
 from seizu_trivy_worker_plugin.payloads import (
     MAX_SCAN_AGE_HOURS,
+    ScanReason,
     TrivyImageScanResult,
     TrivyRecentScansInput,
     TrivyRecordAttemptInput,
@@ -44,7 +46,7 @@ async def _enqueue(connection: AsyncConnection, plugin: str, dataset: str, keys:
 
 
 def _migrate(connection: sa.Connection, *names: str) -> None:
-    for name in names or ("0001_image_scans", "0002_last_attempts"):
+    for name in names or ("0001_image_scans", "0002_last_attempts", "0003_reasons", "0004_requested_platforms"):
         migration = importlib.import_module(f"seizu_trivy_worker_plugin.migrations.{name}")
         with Operations.context(MigrationContext.configure(connection)):
             migration.upgrade()
@@ -322,10 +324,110 @@ async def test_scans_recorded_before_attempts_were_are_completed_ones(tmp_path: 
     async with engine.begin() as connection:
         await connection.run_sync(_migrate, "0001_image_scans")
         await connection.execute(insertion, {"digest": A, "time": "2026-01-02 03:04:05.000000"})
-        await connection.run_sync(_migrate, "0002_last_attempts")
+        await connection.run_sync(_migrate, "0002_last_attempts", "0003_reasons", "0004_requested_platforms")
         # A worker of the previous version, during an upgrade.
         await connection.execute(insertion, {"digest": B, "time": "2026-01-02 03:04:05.000000"})
         rows = {row.digest: row for row in await connection.execute(sa.select(image_scans))}
     await engine.dispose()
     assert (rows[A].status, rows[B].status) == ("completed", "completed")
     assert rows[A].last_attempted_at == rows[A].scanned_at
+
+
+async def test_the_record_of_an_index_goes_once_its_platforms_image_has_one(database: AsyncEngine) -> None:
+    index = f"ghcr.io/acme/app@{B}"
+    await _attempt("refused", 2, image=index)
+    queued.clear()
+    # The name is still the index's, and the digest the image's.
+    await record_attempt(TrivyRecordAttemptInput(_completed(A, image=index), attempted_at=_ago(1)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["digest"], node["image"], node["status"]) == (A, index, "completed")
+    assert queued == [("trivy", "image_scans", [A, B])]
+
+
+async def test_a_platform_that_is_missing_stays_recorded_while_others_are_scanned(database: AsyncEngine) -> None:
+    index = f"ghcr.io/acme/app@{B}"
+
+    async def refuse(reason: str, hours_ago: float) -> None:
+        result = TrivyImageScanResult(image=index, status="refused", digest=B, reason=reason)
+        await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+
+    async def scan_other(status: str, hours_ago: float) -> list[str]:
+        result = replace(_completed(A, image=index), status=status)
+        await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+        return sorted(node["digest"] for node in await IMAGE_SCANS.read(None))
+
+    await refuse("platform_not_available", 5)
+    # Recorded late, and then on time.
+    assert await scan_other("failed", 6) == [A, B]
+    assert await scan_other("completed", 1) == [A, B]
+    # Nothing has asked for it in a while.
+    assert await scan_other("completed", -24 * 8) == [A]
+    # A lookup that failed is out of date once one succeeds, and not before.
+    await refuse("lookup_failed", 5)
+    assert await scan_other("completed", 6) == [A, B]
+    assert await scan_other("completed", 4) == [A]
+
+
+async def test_a_completed_scan_is_never_taken_for_the_record_of_an_index(database: AsyncEngine) -> None:
+    await record_scan(_completed(B))
+    await record_scan(_completed(A, image=f"ghcr.io/acme/app@{B}"))
+    assert {node["digest"] for node in await IMAGE_SCANS.read(None)} == {A, B}
+
+
+async def test_a_failed_image_named_by_tag_is_recorded_if_its_digest_is_known(database: AsyncEngine) -> None:
+    result = TrivyImageScanResult(image="ghcr.io/acme/app:latest", status="failed", digest=A)
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(1)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["digest"], node["image"], node["status"]) == (A, "ghcr.io/acme/app:latest", "failed")
+
+
+async def test_the_reason_is_that_of_the_last_attempt(database: AsyncEngine) -> None:
+    async def attempt(status: str, reason: str, hours_ago: float) -> str | None:
+        result = TrivyImageScanResult(image=A_IMAGE, status=status, reason=reason)
+        await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+        (node,) = await IMAGE_SCANS.read(None)
+        reason_now: str | None = node["reason"]
+        return reason_now
+
+    assert await attempt("refused", "image_too_large", 5) == "image_too_large"
+    assert await attempt("failed", "timed_out", 4) == "timed_out"
+    # Recorded late.
+    assert await attempt("refused", "registry_not_allowed", 6) == "timed_out"
+    # Only the codes an admin has agreed to, whatever a worker sends.
+    assert await attempt("failed", "could not reach secret.internal", 3) is None
+    await attempt("failed", "scan_failed", 2)
+    await record_attempt(TrivyRecordAttemptInput(_completed(A), attempted_at=_ago(0)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["status"], node["reason"]) == ("completed", None)
+
+
+async def test_each_platform_of_a_tag_has_its_own_attempt(database: AsyncEngine) -> None:
+    async def attempt(digest: str, platform: str, hours_ago: float) -> None:
+        result = _completed(digest, image="ghcr.io/acme/app:1")
+        await record_attempt(TrivyRecordAttemptInput(result, _ago(hours_ago), platform))
+
+    async def platforms() -> dict[str, str | None]:
+        return {node["digest"]: node["requested_platform"] for node in await IMAGE_SCANS.read(None)}
+
+    await attempt(A, "linux/amd64", 3)
+    await attempt(B, "linux/arm64", 2)
+    assert await platforms() == {A: "linux/amd64", B: "linux/arm64"}
+    # Goes with the name, which is the last attempt's.
+    await attempt(A, "linux/s390x", 4)
+    assert (await platforms())[A] == "linux/amd64"
+    await attempt(A, "", 1)
+    assert (await platforms())[A] is None
+
+
+async def test_a_completed_scan_has_no_reason_whoever_recorded_it(database: AsyncEngine) -> None:
+    result = TrivyImageScanResult(image=A_IMAGE, status="refused", reason="image_too_large")
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(1)))
+    # As a version without reasons does, while Seizu is being upgraded.
+    async with database.begin() as connection:
+        await connection.execute(sa.update(image_scans).values(status="completed"))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["status"], node["reason"]) == ("completed", None)
+
+
+def test_every_reason_fits_its_column() -> None:
+    assert max(map(len, ScanReason)) <= 32

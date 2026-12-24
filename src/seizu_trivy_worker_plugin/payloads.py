@@ -10,10 +10,13 @@ refuses.
 """
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 SCAN_IMAGE_ACTIVITY = "scan_container_image"
 # Whether the worker may scan each image, without scanning it.
 AUTHORIZE_IMAGES_ACTIVITY = "authorize_container_images"
+# Which one platform's image each name stands for, as its registry says now.
+RESOLVE_IMAGES_ACTIVITY = "resolve_container_images"
 # These run in Seizu's Temporal worker, not the Trivy worker.
 FIND_RECENT_SCANS_ACTIVITY = "trivy_find_recent_scans"
 RECORD_SCAN_ACTIVITY = "trivy_record_scan"
@@ -27,8 +30,8 @@ MAX_SCAN_AGE_HOURS = 365 * 24
 
 # ``ApplicationError.type`` values the worker raises.
 # The worker will not scan the image, now or later: not a valid reference, in a
-# registry it does not allow, a multi-platform index, or over its size limits. Never
-# retried.
+# registry it does not allow, without the platform asked for, or over its size limits.
+# Never retried.
 IMAGE_REFUSED = "TrivyImageRefused"
 SCAN_FAILED = "TrivyScanFailed"
 # The report could not be written, which would fail every other image too.
@@ -45,6 +48,34 @@ IMAGE_NOT_ALLOWED = "refused"
 # Not scanned: its last scan is recent enough.
 IMAGE_SKIPPED = "skipped"
 
+
+class ScanReason(StrEnum):
+    """Why an image was refused or could not be scanned.
+
+    Stored, and copied into the graph: add values, and never rename one. The worker sends it
+    as the first detail of an ``ApplicationError``, or beside the error in an answer.
+    """
+
+    # Refused.
+    REGISTRY_NOT_ALLOWED = "registry_not_allowed"
+    PLATFORM_NOT_AVAILABLE = "platform_not_available"
+    # The image or platform is not one, whatever a registry has.
+    INVALID_REFERENCE = "invalid_reference"
+    IMAGE_TOO_LARGE = "image_too_large"
+    # Or its SBOM.
+    REPORT_TOO_LARGE = "report_too_large"
+    # Failed. The registry did not say what the name stands for.
+    LOOKUP_FAILED = "lookup_failed"
+    TIMED_OUT = "timed_out"
+    # Any other failure.
+    SCAN_FAILED = "scan_failed"
+
+
+def known_reason(value: object) -> str:
+    """``value`` if it is a :class:`ScanReason`, and "" for anything else, such as a newer worker's."""
+    return value if isinstance(value, str) and value in set(ScanReason) else ""
+
+
 # TrivyScanResult.status values.
 STATUS_COMPLETED = "completed"
 STATUS_COMPLETED_WITH_ERRORS = "completed_with_errors"
@@ -54,14 +85,14 @@ STATUS_COMPLETED_WITH_ERRORS = "completed_with_errors"
 class TrivyImageScanResult:
     image: str
     status: str  # completed | failed | refused | skipped
-    # The image's digest, as the registry resolved it.
+    # The digest of the image scanned: for a multi-platform one, that of the platform's image.
     digest: str = ""
     # Where the report is, relative to the worker's results location.
     report: str = ""
     # Vulnerabilities found, by severity. A skipped image has those of its last scan.
     vulnerabilities: dict[str, int] = field(default_factory=dict)
     duration_seconds: float = 0.0
-    # Why the scan failed.
+    # Why the scan failed or was refused, in words.
     error: str = ""
     # When the scan's report was saved, in ISO 8601. A skipped image has its last scan's.
     scanned_at: str = ""
@@ -69,6 +100,10 @@ class TrivyImageScanResult:
     from_sbom: bool = False
     # This full scan's SBOM was saved, for later scans to use.
     sbom_saved: bool = False
+    # The platform scanned, such as linux/amd64, if ``image`` names several. The one asked for, if none was chosen.
+    platform: str = ""
+    # As ``error``: a ScanReason, or empty if the worker gave none.
+    reason: str = ""
 
 
 @dataclass
@@ -99,6 +134,8 @@ class TrivyScanProgress:
     batches: int = 0
     # Images that failed in this pass, for the next one.
     failed: list[str] = field(default_factory=list)
+    # As ``TrivyScanInput.platforms``, for ``failed``.
+    failed_platforms: list[str] = field(default_factory=list)
     # The images that are done.
     result: TrivyScanResult = field(default_factory=TrivyScanResult)
 
@@ -127,6 +164,9 @@ class TrivyScanInput:
     # An image scanned in full less than this long ago is scanned again from its saved
     # SBOM. 0 scans every image in full.
     full_scan_after_seconds: int = 0
+    # The platform to scan of each of ``images``, in their order, such as linux/arm64. An
+    # empty one leaves it to the worker, and an empty list does so for every image.
+    platforms: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +191,42 @@ class TrivyAuthorizeImagesResult:
     allowed: list[str] = field(default_factory=list)
     # The others, and why the worker refuses each.
     refused: dict[str, str] = field(default_factory=dict)
+    # A ScanReason for each of ``refused``.
+    reasons: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class TrivyResolveImagesInput:
+    images: list[str] = field(default_factory=list)
+    # One for each image, as in ``TrivyScanInput``.
+    platforms: list[str] = field(default_factory=list)
+    # The worker answers within this time, with an error for each image it did not get to.
+    timeout_seconds: int = 480
+
+
+@dataclass
+class TrivyResolvedImage:
+    # The image to scan, named by the digest of one platform's image. Empty if there is none.
+    image: str = ""
+    # The digest of ``image``. Without one, that of what the name stands for, if known.
+    digest: str = ""
+    # The platform chosen, if the name stands for several.
+    platform: str = ""
+    # Why there is no image to scan.
+    error: str = ""
+    # The worker would say the same every time.
+    refused: bool = False
+    # As ``error``: a ScanReason.
+    reason: str = ""
+    # The time was up before the worker began with this image.
+    not_reached: bool = False
+
+
+@dataclass
+class TrivyResolveImagesResult:
+    """One answer for every image, in their order."""
+
+    images: list[TrivyResolvedImage] = field(default_factory=list)
 
 
 @dataclass
@@ -166,6 +242,9 @@ class TrivyRecordAttemptInput:
     result: TrivyImageScanResult
     # When the attempt ended, in ISO 8601, by the clock that times every attempt.
     attempted_at: str
+    # The platform that was asked for with ``result.image``, which can be another than the one
+    # found or none. Empty if the scan named none.
+    requested_platform: str = ""
 
 
 @dataclass

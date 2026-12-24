@@ -24,6 +24,7 @@ IMAGE_SCANS = GraphSyncDataset(
     properties=(
         "digest",
         "image",
+        "requested_platform",
         "status",
         "reason",
         "last_attempted_at",
@@ -37,6 +38,7 @@ IMAGE_SCANS = GraphSyncDataset(
     ),
     synced=(
         "Image digest, and the registry, repository and tag or digest of the last attempt to scan it",
+        "The platform that attempt asked for, such as linux/arm64",
         "Whether that attempt completed, failed or was refused, and when",
         "Why it failed or was refused, as one of a fixed list of codes, such as registry_not_allowed",
         "When a scan last completed, and when a full one did",

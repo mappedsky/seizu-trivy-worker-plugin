@@ -46,7 +46,7 @@ async def _enqueue(connection: AsyncConnection, plugin: str, dataset: str, keys:
 
 
 def _migrate(connection: sa.Connection, *names: str) -> None:
-    for name in names or ("0001_image_scans", "0002_last_attempts", "0003_reasons"):
+    for name in names or ("0001_image_scans", "0002_last_attempts", "0003_reasons", "0004_requested_platforms"):
         migration = importlib.import_module(f"seizu_trivy_worker_plugin.migrations.{name}")
         with Operations.context(MigrationContext.configure(connection)):
             migration.upgrade()
@@ -324,7 +324,7 @@ async def test_scans_recorded_before_attempts_were_are_completed_ones(tmp_path: 
     async with engine.begin() as connection:
         await connection.run_sync(_migrate, "0001_image_scans")
         await connection.execute(insertion, {"digest": A, "time": "2026-01-02 03:04:05.000000"})
-        await connection.run_sync(_migrate, "0002_last_attempts", "0003_reasons")
+        await connection.run_sync(_migrate, "0002_last_attempts", "0003_reasons", "0004_requested_platforms")
         # A worker of the previous version, during an upgrade.
         await connection.execute(insertion, {"digest": B, "time": "2026-01-02 03:04:05.000000"})
         rows = {row.digest: row for row in await connection.execute(sa.select(image_scans))}
@@ -399,6 +399,24 @@ async def test_the_reason_is_that_of_the_last_attempt(database: AsyncEngine) -> 
     await record_attempt(TrivyRecordAttemptInput(_completed(A), attempted_at=_ago(0)))
     (node,) = await IMAGE_SCANS.read(None)
     assert (node["status"], node["reason"]) == ("completed", None)
+
+
+async def test_each_platform_of_a_tag_has_its_own_attempt(database: AsyncEngine) -> None:
+    async def attempt(digest: str, platform: str, hours_ago: float) -> None:
+        result = _completed(digest, image="ghcr.io/acme/app:1")
+        await record_attempt(TrivyRecordAttemptInput(result, _ago(hours_ago), platform))
+
+    async def platforms() -> dict[str, str | None]:
+        return {node["digest"]: node["requested_platform"] for node in await IMAGE_SCANS.read(None)}
+
+    await attempt(A, "linux/amd64", 3)
+    await attempt(B, "linux/arm64", 2)
+    assert await platforms() == {A: "linux/amd64", B: "linux/arm64"}
+    # Goes with the name, which is the last attempt's.
+    await attempt(A, "linux/s390x", 4)
+    assert (await platforms())[A] == "linux/amd64"
+    await attempt(A, "", 1)
+    assert (await platforms())[A] is None
 
 
 def test_every_reason_fits_its_column() -> None:

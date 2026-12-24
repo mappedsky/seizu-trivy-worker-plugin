@@ -301,9 +301,10 @@ class TrivyImageScanBatchWorkflow:
         self._keeps_attempts = workflow.patched(_ATTEMPTS_PATCH)
         recent = await self._recent_scans(scan, scan.images)
         skipped = {result.image: result for result in await self._authorized(scan, recent.skipped)}
+        platforms = scan.platforms or [""] * len(scan.images)
         for result in skipped.values():
             if result.status == IMAGE_NOT_ALLOWED:
-                await self._record(result)
+                await self._record(result, platforms[scan.images.index(result.image)])
         use_sbom = set(recent.use_sbom)
         results = {index: skipped[image] for index, image in enumerate(scan.images) if image in skipped}
         # What to scan for each of the others.
@@ -331,7 +332,7 @@ class TrivyImageScanBatchWorkflow:
                         image="", status=status, error=_shorten(target.error), reason=known_reason(target.reason)
                     )
                     results[index] = result = self._named(result, scan.images[index], target)
-                    await self._record(result)
+                    await self._record(result, platforms[index])
         # Shared by the tasks below: each takes the next image when it is free.
         remaining = iter([(index, target) for index, target in found.items() if index not in results])
 
@@ -339,7 +340,7 @@ class TrivyImageScanBatchWorkflow:
             for index, target in remaining:
                 result = await self._scan_image(scan, target.image, target.image in use_sbom)
                 results[index] = result = self._named(result, scan.images[index], target)
-                await self._record(result)
+                await self._record(result, platforms[index])
 
         tasks = [asyncio.create_task(scan_remaining()) for _ in range(max(1, scan.parallel_scans))]
         try:
@@ -469,7 +470,7 @@ class TrivyImageScanBatchWorkflow:
             for image, error in answer.refused.items()
         ]
 
-    async def _record(self, result: TrivyImageScanResult) -> None:
+    async def _record(self, result: TrivyImageScanResult, requested_platform: str) -> None:
         completed = result.status == IMAGE_COMPLETED
         if not self._keeps_records or not (completed or self._keeps_attempts):
             return
@@ -477,10 +478,11 @@ class TrivyImageScanBatchWorkflow:
         now = workflow.now()
         if completed:
             result = replace(result, scanned_at=completed_at(result.scanned_at, now).isoformat())
+        attempt = TrivyRecordAttemptInput(result, now.isoformat(), requested_platform)
         try:
             await workflow.execute_activity(
                 RECORD_ATTEMPT_ACTIVITY if self._keeps_attempts else RECORD_SCAN_ACTIVITY,
-                TrivyRecordAttemptInput(result, attempted_at=now.isoformat()) if self._keeps_attempts else result,
+                attempt if self._keeps_attempts else result,
                 start_to_close_timeout=_RECORDS_ATTEMPT_TIMEOUT,
                 schedule_to_close_timeout=_RECORDS_TIMEOUT,
             )

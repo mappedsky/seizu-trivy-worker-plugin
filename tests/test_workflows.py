@@ -56,6 +56,7 @@ class Records:
 
     def __init__(self, *recent: str, use_sbom: tuple[str, ...] = (), down: bool = False, failures: int = 0) -> None:
         self.recent = recent
+        self.platforms: list[tuple[str, str, str]] = []
         self.use_sbom = use_sbom
         self.down = down
         self.lookups: list[TrivyRecentScansInput] = []
@@ -96,6 +97,7 @@ class Records:
             if self.down or self.attempts <= self.failures:
                 raise ConnectionError("no database")
             self.statuses.append((result.image, result.status))
+            self.platforms.append((result.image, attempt.requested_platform, result.status))
             if result.status == "completed":
                 self.recorded.append(result.image)
                 self.results.append(result)
@@ -607,6 +609,30 @@ async def test_a_lookup_that_breaks_is_a_failure_and_not_a_refusal(env: Workflow
     result = await _scan(env, ["a:1"], _complete, resolve=resolve, retry_attempts=1)
     (image,) = result.images
     assert (image.status, "out of memory" in image.error, image.reason) == ("failed", True, "lookup_failed")
+
+
+async def test_an_attempt_is_recorded_with_the_platform_that_was_asked_for(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        """Finds a variant of each platform but one."""
+        return TrivyResolveImagesResult(
+            [
+                TrivyResolvedImage(error="none", refused=True, digest="index")
+                if platform == "linux/none"
+                else TrivyResolvedImage(image=f"app@{platform}", digest=platform, platform=f"{platform}/v9")
+                for platform in request.platforms
+            ]
+        )
+
+    records = Records("banned@1")
+    images, platforms = ["app:1"] * 3 + ["banned@1"], ["linux/arm", "linux/none", "", "linux/amd64"]
+    await _scan(env, images, _complete, records, resolve=resolve, platforms=platforms, rescan_after_seconds=60)
+    assert sorted(records.platforms) == [
+        ("app:1", "", "completed"),
+        ("app:1", "linux/arm", "completed"),
+        ("app:1", "linux/none", "refused"),
+        ("banned@1", "linux/amd64", "refused"),
+    ]
 
 
 async def test_slow_lookups_do_not_use_up_the_turns_of_other_images(env: WorkflowEnvironment) -> None:

@@ -242,6 +242,9 @@ class TrivyRecordAttemptInput:
     result: TrivyImageScanResult
     # When the attempt ended, in ISO 8601, by the clock that times every attempt.
     attempted_at: str
+    # The platform that was asked for with ``result.image``, which can be another than the one
+    # found or none. Empty if the scan named none.
+    requested_platform: str = ""
 
 
 @dataclass

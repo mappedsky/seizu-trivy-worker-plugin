@@ -4,8 +4,8 @@ These activities run in Seizu's Temporal worker, which has the database. The Tri
 worker has no access to it.
 
 A scan is recorded under the image's digest, as its report is. A failed or refused attempt
-changes only ``status``, ``reason``, ``last_attempted_at`` and ``image``, never what says when an image was
-scanned, so the next run tries it again.
+changes only ``status``, ``reason``, ``last_attempted_at``, ``image`` and
+``requested_platform``, never what says when an image was scanned, so the next run tries it again.
 """
 
 import re
@@ -61,6 +61,8 @@ image_scans = sa.Table(
     sa.Column("last_attempted_at", sa.DateTime(timezone=True), nullable=False),
     # Why that attempt failed or was refused, as a ScanReason. None if it completed, or that is not known.
     sa.Column("reason", sa.String(32), nullable=True),
+    # The platform asked for with ``image``. None if none was, or that is not known.
+    sa.Column("requested_platform", sa.Text, nullable=True),
 )
 
 
@@ -141,6 +143,7 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         "status": result.status,
         "last_attempted_at": datetime.fromisoformat(attempt.attempted_at),
         "reason": known_reason(result.reason) or None,
+        "requested_platform": attempt.requested_platform or None,
     }
     completed = result.status == IMAGE_COMPLETED
     if completed:
@@ -159,7 +162,7 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         return {name: sa.case((is_newer, new[name]), else_=old[name]) for name in names}
 
     is_newer = new.last_attempted_at >= old.last_attempted_at
-    changes = replaced(is_newer, "image", "status", "reason", "last_attempted_at")
+    changes = replaced(is_newer, "image", "requested_platform", "status", "reason", "last_attempted_at")
     if completed:
         # On their own: attempts are timed by another clock than scans, and the older of two
         # overlapping scans can be the only full one.
@@ -222,6 +225,7 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
     query = sa.select(
         columns.digest,
         columns.image,
+        columns.requested_platform,
         columns.status,
         columns.reason,
         columns.last_attempted_at,
@@ -237,6 +241,7 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
         {
             "digest": row.digest,
             "image": row.image,
+            "requested_platform": row.requested_platform,
             "status": row.status,
             "reason": row.reason,
             "last_attempted_at": _iso(row.last_attempted_at),

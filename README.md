@@ -64,7 +64,7 @@ ended, as `status` (`completed`, `failed` or `refused`), `reason` and `last_atte
 completed scan, `scanned_at`, `full_scanned_at`, and the number of vulnerabilities as `critical`,
 `high`, `medium`, `low` and `unknown`. An image never scanned successfully has none of the last
 group. A failed or refused image is there only if its digest is known, which a tag's is not when
-its registry is not allowed or did not answer. `image` is the name that was asked for. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
+its registry is not allowed or did not answer. `image` is the name that was asked for, and `requested_platform` the platform asked for with it, if any. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
 its digest. A restricted graph user needs grants for these.
 
 `reason`, here and in the activity's output, is one of:

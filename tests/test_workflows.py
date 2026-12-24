@@ -609,6 +609,34 @@ async def test_a_lookup_that_breaks_is_a_failure_and_not_a_refusal(env: Workflow
     assert (image.status, "out of memory" in image.error, image.reason) == ("failed", True, "lookup_failed")
 
 
+async def test_slow_lookups_do_not_use_up_the_turns_of_other_images(env: WorkflowEnvironment) -> None:
+    asked: list[list[str]] = []
+
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        """Gets to two images before the time is up."""
+        asked.append(request.images)
+        late = TrivyResolvedImage(error="took too long", reason=ScanReason.LOOKUP_FAILED)
+        begun = [late if image.startswith("slow") else TrivyResolvedImage(image=image) for image in request.images[:2]]
+        return TrivyResolveImagesResult(begun + [replace(late, not_reached=True)] * (len(request.images) - 2))
+
+    result = await _scan(env, ["slow1", "slow2", "slow3", "a", "b"], _complete, resolve=resolve, retry_attempts=1)
+    assert asked == [["slow1", "slow2", "slow3", "a", "b"], ["slow3", "a", "b"], ["b"]]
+    assert {image.image: image.status for image in result.images} == {
+        **dict.fromkeys(["slow1", "slow2", "slow3"], "failed"),
+        **dict.fromkeys(["a", "b"], "completed"),
+    }
+
+
+async def test_a_worker_that_gets_to_no_image_is_not_asked_forever(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        return TrivyResolveImagesResult([TrivyResolvedImage(error="late", not_reached=True)] * len(request.images))
+
+    result = await _scan(env, ["a", "b"], _complete, resolve=resolve, retry_attempts=1)
+    assert [image.status for image in result.images] == ["failed", "failed"]
+
+
 async def test_the_reason_is_the_code_the_worker_gave(env: WorkflowEnvironment) -> None:
     details: dict[str, tuple[object, ...]] = {
         "large": (ScanReason.IMAGE_TOO_LARGE,),

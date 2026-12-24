@@ -27,6 +27,7 @@ from seizu_trivy_worker_plugin.payloads import (
     MAX_SCAN_AGE_HOURS,
     RECORD_ATTEMPT_ACTIVITY,
     RECORD_SCAN_ACTIVITY,
+    ScanReason,
     TrivyImageScanResult,
     TrivyRecentScansInput,
     TrivyRecentScansResult,
@@ -37,6 +38,9 @@ from seizu_trivy_worker_plugin.payloads import (
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # Records deleted at once. The next scan deletes more.
 _MAX_DELETED = 5000
+# How long an index's missing platform stays recorded once nothing asks for it. Above the time a
+# scan takes, in which another platform of the index can complete long after the refusal.
+_REFUSAL_KEPT = timedelta(days=7)
 _SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 
 # Matches the revisions in ``migrations``.
@@ -168,9 +172,17 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         changed = [digest]
         if named and named != digest:
             # The digest of a multi-platform index, recorded when no platform could be chosen. The
-            # platform's image has a record of its own now.
+            # platform's image has a record of its own now, but another platform may still be missing.
+            attempted_at = values["last_attempted_at"]
+            is_missing_platform = old.reason.is_not_distinct_from(ScanReason.PLATFORM_NOT_AVAILABLE.value)
+            obsolete = sa.case(
+                (is_missing_platform, old.last_attempted_at < attempted_at - _REFUSAL_KEPT),
+                else_=old.last_attempted_at <= attempted_at,
+            )
             changed += await connection.scalars(
-                sa.delete(image_scans).where(old.digest == named, old.scanned_at.is_(None)).returning(old.digest)
+                sa.delete(image_scans)
+                .where(old.digest == named, old.scanned_at.is_(None), obsolete)
+                .returning(old.digest)
             )
         await _queue_for_graph(connection, changed)
 

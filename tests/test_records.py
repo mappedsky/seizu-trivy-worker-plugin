@@ -1,6 +1,7 @@
 import importlib
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -341,6 +342,30 @@ async def test_the_record_of_an_index_goes_once_its_platforms_image_has_one(data
     (node,) = await IMAGE_SCANS.read(None)
     assert (node["digest"], node["image"], node["status"]) == (A, index, "completed")
     assert queued == [("trivy", "image_scans", [A, B])]
+
+
+async def test_a_platform_that_is_missing_stays_recorded_while_others_are_scanned(database: AsyncEngine) -> None:
+    index = f"ghcr.io/acme/app@{B}"
+
+    async def refuse(reason: str, hours_ago: float) -> None:
+        result = TrivyImageScanResult(image=index, status="refused", digest=B, reason=reason)
+        await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+
+    async def scan_other(status: str, hours_ago: float) -> list[str]:
+        result = replace(_completed(A, image=index), status=status)
+        await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(hours_ago)))
+        return sorted(node["digest"] for node in await IMAGE_SCANS.read(None))
+
+    await refuse("platform_not_available", 5)
+    # Recorded late, and then on time.
+    assert await scan_other("failed", 6) == [A, B]
+    assert await scan_other("completed", 1) == [A, B]
+    # Nothing has asked for it in a while.
+    assert await scan_other("completed", -24 * 8) == [A]
+    # A lookup that failed is out of date once one succeeds, and not before.
+    await refuse("lookup_failed", 5)
+    assert await scan_other("completed", 6) == [A, B]
+    assert await scan_other("completed", 4) == [A]
 
 
 async def test_a_completed_scan_is_never_taken_for_the_record_of_an_index(database: AsyncEngine) -> None:

@@ -358,9 +358,22 @@ class TrivyImageScanBatchWorkflow:
         return replace(result, image=image, digest=result.digest or found.digest, platform=found.platform)
 
     async def _resolved(self, scan: TrivyScanInput, indexes: list[int]) -> dict[int, TrivyResolvedImage]:
-        """The image to scan for each of these, or why there is none."""
-        if not indexes:
-            return {}
+        """The image to scan for each of these, or why there is none.
+
+        Slow ones use up only their own turn: those the worker did not get to are asked for again.
+        """
+        found: dict[int, TrivyResolvedImage] = {}
+        while indexes:
+            answers = await self._look_up(scan, indexes)
+            found |= answers
+            left = [index for index in indexes if answers[index].not_reached]
+            if len(left) == len(indexes):
+                break
+            indexes = left
+        return found
+
+    async def _look_up(self, scan: TrivyScanInput, indexes: list[int]) -> dict[int, TrivyResolvedImage]:
+        """The worker's answer for each of these, as many as it gets to in one activity."""
         platforms = scan.platforms or [""] * len(scan.images)
         images = [scan.images[index] for index in indexes]
         try:

@@ -218,6 +218,8 @@ class TrivyResolvedImage:
     refused: bool = False
     # As ``error``: a ScanReason.
     reason: str = ""
+    # The time was up before the worker began with this image.
+    not_reached: bool = False
 
 
 @dataclass

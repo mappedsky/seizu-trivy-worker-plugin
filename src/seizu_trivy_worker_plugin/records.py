@@ -243,7 +243,8 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
             "image": row.image,
             "requested_platform": row.requested_platform,
             "status": row.status,
-            "reason": row.reason,
+            # A version without this column can have recorded the scan that completed.
+            "reason": None if row.status == IMAGE_COMPLETED else row.reason,
             "last_attempted_at": _iso(row.last_attempted_at),
             "scanned_at": _iso(row.scanned_at),
             "full_scanned_at": _iso(row.full_scanned_at),

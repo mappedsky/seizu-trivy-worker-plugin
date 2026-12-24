@@ -90,7 +90,9 @@ def _images(rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
                 " registry.example.com/app@sha256:…"
             )
         # Null when the graph does not know it, such as for a container whose node was not synced.
-        platform = row.get(PLATFORM_COLUMN) or ""
+        platform = row.get(PLATFORM_COLUMN)
+        if platform is None:
+            platform = ""
         if not isinstance(platform, str):
             raise WorkflowConfigError(
                 f"Input row {number} has a '{PLATFORM_COLUMN}' that is not text. Name one platform, such as linux/arm64"

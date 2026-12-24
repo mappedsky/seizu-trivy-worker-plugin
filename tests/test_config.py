@@ -45,9 +45,10 @@ def test_each_platform_of_an_image_is_scanned_once() -> None:
     assert (built.images, built.platforms) == (["app:1"] * 3, ["linux/amd64", "linux/arm64", ""])
 
 
-def test_a_platform_that_is_not_text_is_named() -> None:
+@pytest.mark.parametrize("platform", [["linux/amd64"], [], 0, False])
+def test_a_platform_that_is_not_text_is_named(platform: object) -> None:
     with pytest.raises(WorkflowConfigError, match="row 1 has a 'platform'"):
-        config.build_input(_context([{"image": "app:1", "platform": ["linux/amd64"]}]))
+        config.build_input(_context([{"image": "app:1", "platform": platform}]))
 
 
 @pytest.mark.parametrize("row", [{}, {"image": None}, {"image": ""}, {"image": "  "}, {"image": ["a"]}])

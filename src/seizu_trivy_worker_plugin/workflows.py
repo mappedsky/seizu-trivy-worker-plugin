@@ -320,8 +320,9 @@ class TrivyImageScanBatchWorkflow:
             names = [found[index].image for index in unknown if found[index].image not in {"", *looked_up}]
             recent = await self._recent_scans(scan, list(dict.fromkeys(names)))
             use_sbom.update(recent.use_sbom)
-            # The worker has just allowed these.
-            skipped = {result.image: result for result in recent.skipped}
+            # With those skipped above, which a tag can stand for too. The worker has allowed them all.
+            skipped = {image: result for image, result in skipped.items() if result.status == IMAGE_SKIPPED}
+            skipped |= {result.image: result for result in recent.skipped}
             for index in unknown:
                 target = found[index]
                 if target.image in skipped:

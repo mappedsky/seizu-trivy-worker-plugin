@@ -419,5 +419,15 @@ async def test_each_platform_of_a_tag_has_its_own_attempt(database: AsyncEngine)
     assert (await platforms())[A] is None
 
 
+async def test_a_completed_scan_has_no_reason_whoever_recorded_it(database: AsyncEngine) -> None:
+    result = TrivyImageScanResult(image=A_IMAGE, status="refused", reason="image_too_large")
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(1)))
+    # As a version without reasons does, while Seizu is being upgraded.
+    async with database.begin() as connection:
+        await connection.execute(sa.update(image_scans).values(status="completed"))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["status"], node["reason"]) == ("completed", None)
+
+
 def test_every_reason_fits_its_column() -> None:
     assert max(map(len, ScanReason)) <= 32

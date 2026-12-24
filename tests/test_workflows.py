@@ -271,6 +271,9 @@ async def test_a_scan_with_a_long_history_continues_as_a_new_run() -> None:
         return TrivyImageScanResult(image=scan.image, status="completed", vulnerabilities={"LOW": 1})
 
     images = ["gone", *(str(number) for number in range(workflows.BATCH_SIZE * 2))]
+    # Some without one.
+    platforms = {image: f"linux/{image}" if index % 3 else "" for index, image in enumerate(images)}
+    records = Records()
     # A server that suggests it after every batch.
     async with await WorkflowEnvironment.start_local(
         dev_server_extra_args=["--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=5"]
@@ -278,13 +281,14 @@ async def test_a_scan_with_a_long_history_continues_as_a_new_run() -> None:
         scan = TrivyScanInput(
             scheduled_query_id="sq-1",
             images=images,
+            platforms=list(platforms.values()),
             activity_task_queue="trivy",
             retry_attempts=2,
             retry_wait_seconds=0,
             parallel_scans=20,
         )
         async with (
-            Worker(env.client, task_queue="seizu", workflows=WORKFLOWS, activities=Records().activities()),
+            Worker(env.client, task_queue="seizu", workflows=WORKFLOWS, activities=records.activities()),
             Worker(env.client, task_queue="trivy", activities=[scanner, _resolve]),
         ):
             handle = await env.client.start_workflow(TrivyImageScanWorkflow.run, scan, id="long", task_queue="seizu")
@@ -292,6 +296,7 @@ async def test_a_scan_with_a_long_history_continues_as_a_new_run() -> None:
         first = env.client.get_workflow_handle("long", run_id=handle.first_execution_run_id)
         assert (await first.describe()).status == WorkflowExecutionStatus.CONTINUED_AS_NEW
     assert sorted(scanned) == sorted([*images, "7", "gone"])
+    assert {(image, platform) for image, platform, _ in records.platforms} == set(platforms.items())
     assert (result.status, result.images_total, result.images_completed, result.images_failed) == (
         "completed_with_errors",
         len(images),
@@ -594,6 +599,18 @@ async def test_records_are_used_for_the_digests_that_names_stand_for(env: Workfl
         "sbom@amd64": "completed",
         "due:1": "completed",
     }
+
+
+async def test_a_tag_uses_the_recent_scan_of_a_digest_in_the_same_batch(env: WorkflowEnvironment) -> None:
+    images = ["app@amd64", "app:1", "banned@amd64", "banned:1"]
+    records = Records("app@amd64", "banned@amd64")
+    result = await _scan(env, images, _complete, records, resolve=_resolve_platforms, rescan_after_seconds=60)
+    assert [(image.image, image.status) for image in result.images if image.image.startswith("app")] == [
+        ("app@amd64", "skipped"),
+        ("app:1", "skipped"),
+    ]
+    # Only what the worker allows is shown without a scan.
+    assert {image.image: image.status for image in result.images}["banned@amd64"] == "refused"
 
 
 async def test_a_worker_that_cannot_look_up_platforms_scans_the_images_as_named(env: WorkflowEnvironment) -> None:

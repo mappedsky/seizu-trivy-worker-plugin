@@ -27,6 +27,7 @@ from seizu_trivy_worker_plugin.payloads import (
     SCAN_FAILED,
     SCAN_IMAGE_ACTIVITY,
     WORKER_UNAVAILABLE,
+    ScanReason,
     TrivyAuthorizeImagesInput,
     TrivyAuthorizeImagesResult,
     TrivyImageScanInput,
@@ -115,6 +116,7 @@ async def _authorize(request: TrivyAuthorizeImagesInput) -> TrivyAuthorizeImages
     return TrivyAuthorizeImagesResult(
         allowed=[image for image in request.images if image not in banned],
         refused=dict.fromkeys(banned, "not in an allowed registry"),
+        reasons=dict.fromkeys(banned, ScanReason.REGISTRY_NOT_ALLOWED),
     )
 
 
@@ -385,7 +387,7 @@ async def test_a_recent_scan_shows_nothing_of_an_image_the_worker_would_refuse(e
         ("banned", "refused", {}, ""),
         ("a", "skipped", {"HIGH": 1}, ""),
     ]
-    assert result.images[0].error == "not in an allowed registry"
+    assert (result.images[0].error, result.images[0].reason) == ("not in an allowed registry", "registry_not_allowed")
     assert (result.status, result.images_refused, result.images_completed) == ("completed_with_errors", 1, 0)
 
 
@@ -503,7 +505,11 @@ async def _resolve_platforms(request: TrivyResolveImagesInput) -> TrivyResolveIm
     for image, platform in zip(request.images, request.platforms, strict=True):
         name = image.partition(":")[0]
         if platform == "s390x":
-            answers.append(TrivyResolvedImage(digest="index", error="no such platform", refused=True))
+            answers.append(
+                TrivyResolvedImage(
+                    digest="index", error="no such platform", refused=True, reason="platform_not_available"
+                )
+            )
         elif name == "unreachable":
             answers.append(TrivyResolvedImage(error="503"))
         else:
@@ -541,6 +547,7 @@ async def test_the_image_of_the_platform_asked_for_is_scanned(env: WorkflowEnvir
         ("app:1", "amd64", "amd64", "completed"),
         ("app:1", "arm64", "arm64", "completed"),
     ]
+    assert [image.reason for image in result.images] == ["platform_not_available", "", "scan_failed", "", ""]
     assert sorted(records.statuses) == sorted((image.image, image.status) for image in result.images)
 
 
@@ -599,4 +606,32 @@ async def test_a_lookup_that_breaks_is_a_failure_and_not_a_refusal(env: Workflow
 
     result = await _scan(env, ["a:1"], _complete, resolve=resolve, retry_attempts=1)
     (image,) = result.images
-    assert (image.status, "out of memory" in image.error) == ("failed", True)
+    assert (image.status, "out of memory" in image.error, image.reason) == ("failed", True, "lookup_failed")
+
+
+async def test_the_reason_is_the_code_the_worker_gave(env: WorkflowEnvironment) -> None:
+    details: dict[str, tuple[object, ...]] = {
+        "large": (ScanReason.IMAGE_TOO_LARGE,),
+        "old-worker": (),
+        "new-worker": ("not_known_here",),
+        "odd": ({"a": 1},),
+    }
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        if scan.image == "slow":
+            raise ApplicationError("late", ScanReason.TIMED_OUT, type=SCAN_FAILED)
+        if scan.image == "broken":
+            raise RuntimeError("bug")
+        raise ApplicationError("no", *details[scan.image], type=IMAGE_REFUSED)
+
+    result = await _scan(env, [*details, "slow", "broken"], scanner, retry_attempts=1)
+    assert {image.image: image.reason for image in result.images} == {
+        "large": "image_too_large",
+        # Refused, and it did not say why in a way this version knows.
+        "old-worker": "",
+        "new-worker": "",
+        "odd": "",
+        "slow": "timed_out",
+        "broken": "scan_failed",
+    }

@@ -61,7 +61,11 @@ mypy read.
   Table names start with `plugin_trivy__`, which Seizu checks.
 - **Every write to a record calls `_queue_for_graph` in its transaction.** What is copied is in
   `IMAGE_SCANS`, whose `synced` text an admin agrees to: state every property there. Never add
-  where reports are kept or why a scan failed. Its names are durable.
+  where reports are kept or a scan's error message, which can name internal hosts. Its names are
+  durable. An admin who enabled the dataset is not asked again, so Seizu's upgrade notes must
+  name each property a release adds.
+- **`ScanReason` says why, as a code.** The worker sets it where the error happens, never from its text.
+  Only known values are stored: `known_reason` drops the rest.
 - **No limit on the number of images.** Every image is accounted for in its batch and in
   the totals; only the list in the result may be cut, to fit a payload. The scan keeps
   nothing else for each finished image, and continues as a new run between batches when

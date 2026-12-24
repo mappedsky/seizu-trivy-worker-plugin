@@ -58,6 +58,7 @@ with workflow.unsafe.imports_passed_through():
         SCAN_INCOMPLETE,
         STATUS_COMPLETED_WITH_ERRORS,
         WORKER_UNAVAILABLE,
+        ScanReason,
         TrivyAuthorizeImagesInput,
         TrivyAuthorizeImagesResult,
         TrivyImageScanInput,
@@ -72,6 +73,7 @@ with workflow.unsafe.imports_passed_through():
         TrivyScanInput,
         TrivyScanProgress,
         TrivyScanResult,
+        known_reason,
     )
 
 # Images in one batch, which bounds a batch's history and result.
@@ -120,6 +122,14 @@ def _shorten(error: str) -> str:
     if len(error) <= _ERROR_HEAD_CHARS + _ERROR_TAIL_CHARS:
         return error
     return f"{error[:_ERROR_HEAD_CHARS]} … {error[-_ERROR_TAIL_CHARS:]}"
+
+
+def _reason(cause: BaseException | None, refused: bool) -> str:
+    """The ScanReason for a scan that ended with ``cause``. Empty if a worker refused it and did not say why."""
+    if isinstance(cause, TemporalTimeoutError) and cause.type == TimeoutType.START_TO_CLOSE:
+        return ScanReason.TIMED_OUT
+    given = known_reason(cause.details[0]) if isinstance(cause, ApplicationError) and cause.details else ""
+    return given or ("" if refused else ScanReason.SCAN_FAILED)
 
 
 def _incomplete(message: str) -> ApplicationError:
@@ -317,7 +327,9 @@ class TrivyImageScanBatchWorkflow:
                     results[index] = self._named(skipped[target.image], scan.images[index], target)
                 elif not target.image:
                     status = IMAGE_NOT_ALLOWED if target.refused else IMAGE_FAILED
-                    result = TrivyImageScanResult(image="", status=status, error=_shorten(target.error))
+                    result = TrivyImageScanResult(
+                        image="", status=status, error=_shorten(target.error), reason=known_reason(target.reason)
+                    )
                     results[index] = result = self._named(result, scan.images[index], target)
                     await self._record(result)
         # Shared by the tasks below: each takes the next image when it is free.
@@ -374,7 +386,9 @@ class TrivyImageScanBatchWorkflow:
                 return {index: TrivyResolvedImage(image=image) for index, image in zip(indexes, images, strict=True)}
             workflow.logger.error("Looking up %d images failed: %s", len(images), exc.cause)
             return {
-                index: TrivyResolvedImage(error=f"the Trivy worker could not look up the image: {exc.cause}")
+                index: TrivyResolvedImage(
+                    error=f"the Trivy worker could not look up the image: {exc.cause}", reason=ScanReason.LOOKUP_FAILED
+                )
                 for index in indexes
             }
         if len(answer.images) != len(indexes):
@@ -433,7 +447,12 @@ class TrivyImageScanBatchWorkflow:
             return []
         allowed = set(answer.allowed)
         return [result for result in skipped if result.image in allowed] + [
-            TrivyImageScanResult(image=image, status=IMAGE_NOT_ALLOWED, error=_shorten(error))
+            TrivyImageScanResult(
+                image=image,
+                status=IMAGE_NOT_ALLOWED,
+                error=_shorten(error),
+                reason=known_reason(answer.reasons.get(image)),
+            )
             for image, error in answer.refused.items()
         ]
 
@@ -486,7 +505,10 @@ class TrivyImageScanBatchWorkflow:
             workflow.logger.error("Scan of %s failed: %s", image, error)
             refused = isinstance(cause, ApplicationError) and cause.type == IMAGE_REFUSED
             return TrivyImageScanResult(
-                image=image, status=IMAGE_NOT_ALLOWED if refused else IMAGE_FAILED, error=_shorten(error)
+                image=image,
+                status=IMAGE_NOT_ALLOWED if refused else IMAGE_FAILED,
+                error=_shorten(error),
+                reason=_reason(cause, refused),
             )
         return replace(result, image=image)
 

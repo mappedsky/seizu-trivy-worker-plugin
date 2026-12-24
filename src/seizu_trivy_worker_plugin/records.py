@@ -4,7 +4,7 @@ These activities run in Seizu's Temporal worker, which has the database. The Tri
 worker has no access to it.
 
 A scan is recorded under the image's digest, as its report is. A failed or refused attempt
-changes only ``status``, ``last_attempted_at`` and ``image``, never what says when an image was
+changes only ``status``, ``reason``, ``last_attempted_at`` and ``image``, never what says when an image was
 scanned, so the next run tries it again.
 """
 
@@ -31,6 +31,7 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyRecentScansInput,
     TrivyRecentScansResult,
     TrivyRecordAttemptInput,
+    known_reason,
 )
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -54,6 +55,8 @@ image_scans = sa.Table(
     # How the last attempt ended: completed, failed or refused. Says nothing about whether to scan again.
     sa.Column("status", sa.String(16), nullable=False),
     sa.Column("last_attempted_at", sa.DateTime(timezone=True), nullable=False),
+    # Why that attempt failed or was refused, as a ScanReason. None if it completed, or that is not known.
+    sa.Column("reason", sa.String(32), nullable=True),
 )
 
 
@@ -133,6 +136,7 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         "image": result.image,
         "status": result.status,
         "last_attempted_at": datetime.fromisoformat(attempt.attempted_at),
+        "reason": known_reason(result.reason) or None,
     }
     completed = result.status == IMAGE_COMPLETED
     if completed:
@@ -150,7 +154,8 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
     def replaced(is_newer: sa.ColumnElement[bool], *names: str) -> dict[str, sa.ColumnElement[Any]]:
         return {name: sa.case((is_newer, new[name]), else_=old[name]) for name in names}
 
-    changes = replaced(new.last_attempted_at >= old.last_attempted_at, "image", "status", "last_attempted_at")
+    is_newer = new.last_attempted_at >= old.last_attempted_at
+    changes = replaced(is_newer, "image", "status", "reason", "last_attempted_at")
     if completed:
         # On their own: attempts are timed by another clock than scans, and the older of two
         # overlapping scans can be the only full one.
@@ -206,6 +211,7 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
         columns.digest,
         columns.image,
         columns.status,
+        columns.reason,
         columns.last_attempted_at,
         columns.vulnerabilities,
         columns.scanned_at,
@@ -220,6 +226,7 @@ async def read_scans(digests: Sequence[str] | None) -> list[dict[str, Any]]:
             "digest": row.digest,
             "image": row.image,
             "status": row.status,
+            "reason": row.reason,
             "last_attempted_at": _iso(row.last_attempted_at),
             "scanned_at": _iso(row.scanned_at),
             "full_scanned_at": _iso(row.full_scanned_at),

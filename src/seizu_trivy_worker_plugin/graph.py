@@ -25,6 +25,7 @@ IMAGE_SCANS = GraphSyncDataset(
         "digest",
         "image",
         "status",
+        "reason",
         "last_attempted_at",
         "scanned_at",
         "full_scanned_at",
@@ -37,6 +38,7 @@ IMAGE_SCANS = GraphSyncDataset(
     synced=(
         "Image digest, and the registry, repository and tag or digest of the last attempt to scan it",
         "Whether that attempt completed, failed or was refused, and when",
+        "Why it failed or was refused, as one of a fixed list of codes, such as registry_not_allowed",
         "When a scan last completed, and when a full one did",
         "How many vulnerabilities the last completed scan found, by severity",
         "Links to the images with that digest, from any source in the ontology",
@@ -44,7 +46,7 @@ IMAGE_SCANS = GraphSyncDataset(
     never_synced=(
         "Where reports and SBOMs are kept",
         "Which vulnerabilities were found: cartography's trivy module loads those",
-        "Why a scan failed or was refused, which the workflow's result says",
+        "The error message of a scan that failed or was refused, which the workflow's result has",
         "Failed and refused images whose digest is not known, and earlier scans",
         "The workflow that scanned the image, and how long it took",
     ),

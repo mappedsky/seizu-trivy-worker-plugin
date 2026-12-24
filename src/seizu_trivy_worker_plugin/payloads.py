@@ -10,6 +10,7 @@ refuses.
 """
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 SCAN_IMAGE_ACTIVITY = "scan_container_image"
 # Whether the worker may scan each image, without scanning it.
@@ -47,6 +48,34 @@ IMAGE_NOT_ALLOWED = "refused"
 # Not scanned: its last scan is recent enough.
 IMAGE_SKIPPED = "skipped"
 
+
+class ScanReason(StrEnum):
+    """Why an image was refused or could not be scanned.
+
+    Stored, and copied into the graph: add values, and never rename one. The worker sends it
+    as the first detail of an ``ApplicationError``, or beside the error in an answer.
+    """
+
+    # Refused.
+    REGISTRY_NOT_ALLOWED = "registry_not_allowed"
+    PLATFORM_NOT_AVAILABLE = "platform_not_available"
+    # The image or platform is not one, whatever a registry has.
+    INVALID_REFERENCE = "invalid_reference"
+    IMAGE_TOO_LARGE = "image_too_large"
+    # Or its SBOM.
+    REPORT_TOO_LARGE = "report_too_large"
+    # Failed. The registry did not say what the name stands for.
+    LOOKUP_FAILED = "lookup_failed"
+    TIMED_OUT = "timed_out"
+    # Any other failure.
+    SCAN_FAILED = "scan_failed"
+
+
+def known_reason(value: object) -> str:
+    """``value`` if it is a :class:`ScanReason`, and "" for anything else, such as a newer worker's."""
+    return value if isinstance(value, str) and value in set(ScanReason) else ""
+
+
 # TrivyScanResult.status values.
 STATUS_COMPLETED = "completed"
 STATUS_COMPLETED_WITH_ERRORS = "completed_with_errors"
@@ -63,7 +92,7 @@ class TrivyImageScanResult:
     # Vulnerabilities found, by severity. A skipped image has those of its last scan.
     vulnerabilities: dict[str, int] = field(default_factory=dict)
     duration_seconds: float = 0.0
-    # Why the scan failed.
+    # Why the scan failed or was refused, in words.
     error: str = ""
     # When the scan's report was saved, in ISO 8601. A skipped image has its last scan's.
     scanned_at: str = ""
@@ -73,6 +102,8 @@ class TrivyImageScanResult:
     sbom_saved: bool = False
     # The platform scanned, such as linux/amd64, if ``image`` names several.
     platform: str = ""
+    # As ``error``: a ScanReason, or empty if the worker gave none.
+    reason: str = ""
 
 
 @dataclass
@@ -160,6 +191,8 @@ class TrivyAuthorizeImagesResult:
     allowed: list[str] = field(default_factory=list)
     # The others, and why the worker refuses each.
     refused: dict[str, str] = field(default_factory=dict)
+    # A ScanReason for each of ``refused``.
+    reasons: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -183,6 +216,8 @@ class TrivyResolvedImage:
     error: str = ""
     # The worker would say the same every time.
     refused: bool = False
+    # As ``error``: a ScanReason.
+    reason: str = ""
 
 
 @dataclass

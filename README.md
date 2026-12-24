@@ -60,12 +60,26 @@ own results, failed ones first. A list too long for one Temporal payload is cut,
 
 With Seizu's graph sync, an admin can enable the **Image scans** dataset, which adds a
 `SeizuTrivyImageScan` node for each image: `digest` and `image`; how the last attempt to scan it
-ended, as `status` (`completed`, `failed` or `refused`) and `last_attempted_at`; and of its last
+ended, as `status` (`completed`, `failed` or `refused`), `reason` and `last_attempted_at`; and of its last
 completed scan, `scanned_at`, `full_scanned_at`, and the number of vulnerabilities as `critical`,
 `high`, `medium`, `low` and `unknown`. An image never scanned successfully has none of the last
 group. A failed or refused image is there only if its digest is known, which a tag's is not when
 its registry is not allowed or did not answer. `image` is the name that was asked for. `SEIZU_SCANNED` links it to each `Image` whose `_ont_digest` is
 its digest. A restricted graph user needs grants for these.
+
+`reason`, here and in the activity's output, is one of:
+
+| `reason` | `status` | Meaning |
+|---|---|---|
+| `registry_not_allowed` | `refused` | The image's registry is not in the worker's `TRIVY_ALLOWED_REGISTRIES` |
+| `platform_not_available` | `refused` | The image has none for the platform asked for |
+| `invalid_reference` | `refused` | The row's `image` or `platform` is malformed |
+| `image_too_large`, `report_too_large` | `refused` | Over a size limit of the worker |
+| `lookup_failed` | `failed` | The registry did not say which image the name stands for: it may not exist, need credentials or be unavailable |
+| `timed_out` | `failed` | The scan took longer than its limit |
+| `scan_failed` | `failed` | Anything else, which `error` in the output describes |
+
+It is missing when a worker older than `0.77.0.2` refused the image.
 
 To load the results into the graph, run cartography's `trivy` module after the scan,
 on the same location: [the worker's README](https://github.com/mappedsky/seizu-trivy-worker#where-reports-go)

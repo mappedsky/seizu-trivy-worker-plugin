@@ -548,8 +548,8 @@ async def test_the_image_of_the_platform_asked_for_is_scanned(env: WorkflowEnvir
     assert scanned == ["app@amd64", "app@arm64", "broken@amd64"]
     # Under the names that were asked for, with the digest of what was scanned.
     assert [(image.image, image.platform, image.digest, image.status) for image in result.images] == [
-        ("app:1", "", "index", "refused"),
-        ("unreachable:1", "", "", "failed"),
+        ("app:1", "s390x", "index", "refused"),
+        ("unreachable:1", "arm64", "", "failed"),
         ("broken:1", "amd64", "amd64", "failed"),
         ("app:1", "amd64", "amd64", "completed"),
         ("app:1", "arm64", "arm64", "completed"),
@@ -650,6 +650,27 @@ async def test_an_attempt_is_recorded_with_the_platform_that_was_asked_for(env: 
         ("app:1", "linux/none", "refused"),
         ("banned@1", "linux/amd64", "refused"),
     ]
+
+
+async def test_a_failed_lookup_is_recorded_as_of_when_it_failed(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        failed = TrivyResolvedImage(digest="index", error="503", reason="lookup_failed")
+        if len(request.images) == 1:
+            began.append(datetime.now(UTC))
+            await asyncio.sleep(1)
+            return TrivyResolveImagesResult([failed])
+        return TrivyResolveImagesResult([failed, replace(failed, not_reached=True)])
+
+    began: list[datetime] = []
+    records = Records()
+    result = await _scan(
+        env, ["a", "b"], _complete, records, resolve=resolve, platforms=["linux/arm64", ""], retry_attempts=1
+    )
+    first, second = (datetime.fromisoformat(at) for at in records.attempted_at)
+    assert first <= began[0] < second
+    # Nothing was chosen, so it says what was asked for.
+    assert [(image.image, image.platform) for image in result.images] == [("a", "linux/arm64"), ("b", "")]
 
 
 async def test_slow_lookups_do_not_use_up_the_turns_of_other_images(env: WorkflowEnvironment) -> None:

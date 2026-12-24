@@ -314,7 +314,8 @@ class TrivyImageScanBatchWorkflow:
         if workflow.patched(_PLATFORMS_PATCH):
             # An image with a record was scanned, so its digest is already one platform's.
             unknown = [index for index, target in found.items() if target.image not in use_sbom]
-            found |= await self._resolved(scan, unknown)
+            answers = await self._resolved(scan, unknown)
+            found |= {index: target for index, (target, _) in answers.items()}
             # Again, for the digests that were not known before.
             looked_up = set(scan.images)
             names = [found[index].image for index in unknown if found[index].image not in {"", *looked_up}]
@@ -332,8 +333,9 @@ class TrivyImageScanBatchWorkflow:
                     result = TrivyImageScanResult(
                         image="", status=status, error=_shorten(target.error), reason=known_reason(target.reason)
                     )
+                    target = replace(target, platform=target.platform or platforms[index])
                     results[index] = result = self._named(result, scan.images[index], target)
-                    await self._record(result, platforms[index])
+                    await self._record(result, platforms[index], answers[index][1])
         # Shared by the tasks below: each takes the next image when it is free.
         remaining = iter([(index, target) for index, target in found.items() if index not in results])
 
@@ -359,15 +361,18 @@ class TrivyImageScanBatchWorkflow:
         """The result under the name that was asked for. A failure has the digest too, if it is known."""
         return replace(result, image=image, digest=result.digest or found.digest, platform=found.platform)
 
-    async def _resolved(self, scan: TrivyScanInput, indexes: list[int]) -> dict[int, TrivyResolvedImage]:
-        """The image to scan for each of these, or why there is none.
+    async def _resolved(
+        self, scan: TrivyScanInput, indexes: list[int]
+    ) -> dict[int, tuple[TrivyResolvedImage, datetime]]:
+        """The image to scan for each of these, or why there is none, and when the worker said so.
 
         Slow ones use up only their own turn: those the worker did not get to are asked for again.
         """
-        found: dict[int, TrivyResolvedImage] = {}
+        found: dict[int, tuple[TrivyResolvedImage, datetime]] = {}
         while indexes:
             answers = await self._look_up(scan, indexes)
-            found |= answers
+            now = workflow.now()
+            found |= {index: (answer, now) for index, answer in answers.items()}
             left = [index for index in indexes if answers[index].not_reached]
             if len(left) == len(indexes):
                 break
@@ -471,12 +476,15 @@ class TrivyImageScanBatchWorkflow:
             for image, error in answer.refused.items()
         ]
 
-    async def _record(self, result: TrivyImageScanResult, requested_platform: str) -> None:
+    async def _record(
+        self, result: TrivyImageScanResult, requested_platform: str, attempted_at: datetime | None = None
+    ) -> None:
+        """Record how an attempt ended, at ``attempted_at`` if that was not just now."""
         completed = result.status == IMAGE_COMPLETED
         if not self._keeps_records or not (completed or self._keeps_attempts):
             return
         # The times are set here, once, so that trying to record it again does not make it look newer.
-        now = workflow.now()
+        now = attempted_at or workflow.now()
         if completed:
             result = replace(result, scanned_at=completed_at(result.scanned_at, now).isoformat())
         attempt = TrivyRecordAttemptInput(result, now.isoformat(), requested_platform)

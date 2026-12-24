@@ -100,7 +100,7 @@ class TrivyImageScanResult:
     from_sbom: bool = False
     # This full scan's SBOM was saved, for later scans to use.
     sbom_saved: bool = False
-    # The platform scanned, such as linux/amd64, if ``image`` names several.
+    # The platform scanned, such as linux/amd64, if ``image`` names several. The one asked for, if none was chosen.
     platform: str = ""
     # As ``error``: a ScanReason, or empty if the worker gave none.
     reason: str = ""

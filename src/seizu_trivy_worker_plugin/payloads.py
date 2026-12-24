@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 SCAN_IMAGE_ACTIVITY = "scan_container_image"
 # Whether the worker may scan each image, without scanning it.
 AUTHORIZE_IMAGES_ACTIVITY = "authorize_container_images"
+# Which one platform's image each name stands for, as its registry says now.
+RESOLVE_IMAGES_ACTIVITY = "resolve_container_images"
 # These run in Seizu's Temporal worker, not the Trivy worker.
 FIND_RECENT_SCANS_ACTIVITY = "trivy_find_recent_scans"
 RECORD_SCAN_ACTIVITY = "trivy_record_scan"
@@ -27,8 +29,8 @@ MAX_SCAN_AGE_HOURS = 365 * 24
 
 # ``ApplicationError.type`` values the worker raises.
 # The worker will not scan the image, now or later: not a valid reference, in a
-# registry it does not allow, a multi-platform index, or over its size limits. Never
-# retried.
+# registry it does not allow, without the platform asked for, or over its size limits.
+# Never retried.
 IMAGE_REFUSED = "TrivyImageRefused"
 SCAN_FAILED = "TrivyScanFailed"
 # The report could not be written, which would fail every other image too.
@@ -54,7 +56,7 @@ STATUS_COMPLETED_WITH_ERRORS = "completed_with_errors"
 class TrivyImageScanResult:
     image: str
     status: str  # completed | failed | refused | skipped
-    # The image's digest, as the registry resolved it.
+    # The digest of the image scanned: for a multi-platform one, that of the platform's image.
     digest: str = ""
     # Where the report is, relative to the worker's results location.
     report: str = ""
@@ -69,6 +71,8 @@ class TrivyImageScanResult:
     from_sbom: bool = False
     # This full scan's SBOM was saved, for later scans to use.
     sbom_saved: bool = False
+    # The platform scanned, such as linux/amd64, if ``image`` names several.
+    platform: str = ""
 
 
 @dataclass
@@ -99,6 +103,8 @@ class TrivyScanProgress:
     batches: int = 0
     # Images that failed in this pass, for the next one.
     failed: list[str] = field(default_factory=list)
+    # As ``TrivyScanInput.platforms``, for ``failed``.
+    failed_platforms: list[str] = field(default_factory=list)
     # The images that are done.
     result: TrivyScanResult = field(default_factory=TrivyScanResult)
 
@@ -127,6 +133,9 @@ class TrivyScanInput:
     # An image scanned in full less than this long ago is scanned again from its saved
     # SBOM. 0 scans every image in full.
     full_scan_after_seconds: int = 0
+    # The platform to scan of each of ``images``, in their order, such as linux/arm64. An
+    # empty one leaves it to the worker, and an empty list does so for every image.
+    platforms: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +160,36 @@ class TrivyAuthorizeImagesResult:
     allowed: list[str] = field(default_factory=list)
     # The others, and why the worker refuses each.
     refused: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class TrivyResolveImagesInput:
+    images: list[str] = field(default_factory=list)
+    # One for each image, as in ``TrivyScanInput``.
+    platforms: list[str] = field(default_factory=list)
+    # The worker answers within this time, with an error for each image it did not get to.
+    timeout_seconds: int = 480
+
+
+@dataclass
+class TrivyResolvedImage:
+    # The image to scan, named by the digest of one platform's image. Empty if there is none.
+    image: str = ""
+    # The digest of ``image``. Without one, that of what the name stands for, if known.
+    digest: str = ""
+    # The platform chosen, if the name stands for several.
+    platform: str = ""
+    # Why there is no image to scan.
+    error: str = ""
+    # The worker would say the same every time.
+    refused: bool = False
+
+
+@dataclass
+class TrivyResolveImagesResult:
+    """One answer for every image, in their order."""
+
+    images: list[TrivyResolvedImage] = field(default_factory=list)
 
 
 @dataclass

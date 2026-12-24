@@ -23,6 +23,7 @@ from seizu_trivy_worker_plugin.payloads import (
     RECORD_ATTEMPT_ACTIVITY,
     RECORD_SCAN_ACTIVITY,
     REPORT_NOT_SAVED,
+    RESOLVE_IMAGES_ACTIVITY,
     SCAN_FAILED,
     SCAN_IMAGE_ACTIVITY,
     WORKER_UNAVAILABLE,
@@ -33,6 +34,9 @@ from seizu_trivy_worker_plugin.payloads import (
     TrivyRecentScansInput,
     TrivyRecentScansResult,
     TrivyRecordAttemptInput,
+    TrivyResolvedImage,
+    TrivyResolveImagesInput,
+    TrivyResolveImagesResult,
     TrivyScanInput,
     TrivyScanProgress,
     TrivyScanResult,
@@ -114,12 +118,19 @@ async def _authorize(request: TrivyAuthorizeImagesInput) -> TrivyAuthorizeImages
     )
 
 
+@activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+async def _resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+    """Every name stands for one image."""
+    return TrivyResolveImagesResult([TrivyResolvedImage(image=image) for image in request.images])
+
+
 async def _scan(
     env: WorkflowEnvironment,
     images: list[str],
     scanner: Callable[..., Any] | None,
     records: Records | None = None,
     authorize: Callable[..., Any] | None = _authorize,
+    resolve: Callable[..., Any] | None = _resolve,
     runner: WorkflowRunner | None = None,
     **options: Any,
 ) -> TrivyScanResult:
@@ -145,7 +156,7 @@ async def _scan(
                 TrivyImageScanWorkflow.run, workflow_input, id=str(uuid.uuid4()), task_queue=queue
             )
 
-    scan_activities = [found for found in (scanner, authorize) if found is not None]
+    scan_activities = [found for found in (scanner, authorize, resolve) if found is not None]
     if scanner is None:
         return await run()
     async with Worker(env.client, task_queue=scan_queue, activities=scan_activities):
@@ -236,9 +247,9 @@ def test_what_a_scan_carries_to_its_next_run_fits_in_a_payload() -> None:
     progress = TrivyScanProgress(images_requested=20_000, failed=names[:1000])
     add_results(progress.result, [TrivyImageScanResult(image=name, status="completed") for name in names[:8000]])
     scan = TrivyScanInput(scheduled_query_id="sq-1", images=names)
-    carried = next_input(scan, names[1000:], progress)
+    carried = next_input(scan, [(name, "") for name in names[1000:]], progress)
     assert 1_800_000 < len(json.dumps(asdict(carried))) < 2_000_000
-    assert carried.images == names[1000:]
+    assert (carried.images, carried.platforms) == (names[1000:], [])
     assert carried.progress is not None and carried.progress.result.images
     # Only the list is cut. What is left to do, and the totals, are not.
     assert replace(carried.progress, result=progress.result) == progress
@@ -270,7 +281,7 @@ async def test_a_scan_with_a_long_history_continues_as_a_new_run() -> None:
         )
         async with (
             Worker(env.client, task_queue="seizu", workflows=WORKFLOWS, activities=Records().activities()),
-            Worker(env.client, task_queue="trivy", activities=[scanner]),
+            Worker(env.client, task_queue="trivy", activities=[scanner, _resolve]),
         ):
             handle = await env.client.start_workflow(TrivyImageScanWorkflow.run, scan, id="long", task_queue="seizu")
             result = await handle.result()
@@ -483,3 +494,109 @@ async def test_an_image_with_a_recent_sbom_is_scanned_from_it(env: WorkflowEnvir
     ]
     assert {image.image: image.from_sbom for image in result.images} == {"known": True, "lost": False, "new": False}
     assert (result.images_completed, result.images_from_sbom) == (3, 1)
+
+
+@activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+async def _resolve_platforms(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+    """``app:1`` stands for ``app@amd64`` and ``app@arm64``."""
+    answers = []
+    for image, platform in zip(request.images, request.platforms, strict=True):
+        name = image.partition(":")[0]
+        if platform == "s390x":
+            answers.append(TrivyResolvedImage(digest="index", error="no such platform", refused=True))
+        elif name == "unreachable":
+            answers.append(TrivyResolvedImage(error="503"))
+        else:
+            digest = platform or "amd64"
+            answers.append(TrivyResolvedImage(image=f"{name}@{digest}", digest=digest, platform=digest))
+    return TrivyResolveImagesResult(answers)
+
+
+async def test_the_image_of_the_platform_asked_for_is_scanned(env: WorkflowEnvironment) -> None:
+    scanned: list[str] = []
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        scanned.append(scan.image)
+        if scan.image == "broken@amd64":
+            raise ApplicationError("broken", type=SCAN_FAILED)
+        return TrivyImageScanResult(image=scan.image, status="completed", digest=scan.image.rpartition("@")[2])
+
+    records = Records()
+    result = await _scan(
+        env,
+        ["app:1", "app:1", "app:1", "unreachable:1", "broken:1"],
+        scanner,
+        records,
+        resolve=_resolve_platforms,
+        platforms=["", "arm64", "s390x", "arm64", ""],
+        retry_attempts=1,
+    )
+    assert scanned == ["app@amd64", "app@arm64", "broken@amd64"]
+    # Under the names that were asked for, with the digest of what was scanned.
+    assert [(image.image, image.platform, image.digest, image.status) for image in result.images] == [
+        ("app:1", "", "index", "refused"),
+        ("unreachable:1", "", "", "failed"),
+        ("broken:1", "amd64", "amd64", "failed"),
+        ("app:1", "amd64", "amd64", "completed"),
+        ("app:1", "arm64", "arm64", "completed"),
+    ]
+    assert sorted(records.statuses) == sorted((image.image, image.status) for image in result.images)
+
+
+async def test_a_failed_image_keeps_its_platform_when_it_is_tried_again(env: WorkflowEnvironment) -> None:
+    scanned: list[str] = []
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        scanned.append(scan.image)
+        if scanned.count("app@arm64") == 1 and scan.image == "app@arm64":
+            raise ApplicationError("once", type=SCAN_FAILED)
+        return TrivyImageScanResult(image=scan.image, status="completed")
+
+    result = await _scan(env, ["app:1", "app:1"], scanner, resolve=_resolve_platforms, platforms=["amd64", "arm64"])
+    assert scanned == ["app@amd64", "app@arm64", "app@arm64"]
+    assert (result.images_total, result.images_completed) == (2, 2)
+
+
+async def test_records_are_used_for_the_digests_that_names_stand_for(env: WorkflowEnvironment) -> None:
+    resolved: list[str] = []
+    scanned: list[tuple[str, bool]] = []
+
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        resolved.extend(request.images)
+        return await _resolve_platforms(request)
+
+    @activity.defn(name=SCAN_IMAGE_ACTIVITY)
+    async def scanner(scan: TrivyImageScanInput) -> TrivyImageScanResult:
+        scanned.append((scan.image, scan.use_sbom))
+        return TrivyImageScanResult(image=scan.image, status="completed")
+
+    records = Records("known@amd64", "skipped@amd64", use_sbom=("sbom@amd64", "due@amd64"))
+    images = ["known@amd64", "skipped:1", "sbom@amd64", "due:1"]
+    result = await _scan(env, images, scanner, records, resolve=resolve, rescan_after_seconds=60)
+    # A digest with a record is one platform's already, and needs no registry.
+    assert resolved == ["skipped:1", "due:1"]
+    assert scanned == [("sbom@amd64", True), ("due@amd64", True)]
+    assert {image.image: image.status for image in result.images} == {
+        "known@amd64": "skipped",
+        "skipped:1": "skipped",
+        "sbom@amd64": "completed",
+        "due:1": "completed",
+    }
+
+
+async def test_a_worker_that_cannot_look_up_platforms_scans_the_images_as_named(env: WorkflowEnvironment) -> None:
+    result = await _scan(env, ["a:1"], _complete, resolve=None, platforms=["linux/arm64"])
+    assert [(image.image, image.status) for image in result.images] == [("a:1", "completed")]
+
+
+async def test_a_lookup_that_breaks_is_a_failure_and_not_a_refusal(env: WorkflowEnvironment) -> None:
+    @activity.defn(name=RESOLVE_IMAGES_ACTIVITY)
+    async def resolve(request: TrivyResolveImagesInput) -> TrivyResolveImagesResult:
+        raise RuntimeError("out of memory")
+
+    result = await _scan(env, ["a:1"], _complete, resolve=resolve, retry_attempts=1)
+    (image,) = result.images
+    assert (image.status, "out of memory" in image.error) == ("failed", True)

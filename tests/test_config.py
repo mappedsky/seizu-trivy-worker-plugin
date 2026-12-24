@@ -35,8 +35,19 @@ def _context(rows: list[dict[str, Any]], **action_config: Any) -> WorkflowInputC
 def test_images_are_scanned_once_in_row_order() -> None:
     images = ["ghcr.io/acme/b:1", " ghcr.io/acme/a:1 ", "ghcr.io/acme/b:1"]
     built = config.build_input(_context([{"image": image, "other": 1} for image in images]))
-    assert built.images == ["ghcr.io/acme/b:1", "ghcr.io/acme/a:1"]
+    assert (built.images, built.platforms) == (["ghcr.io/acme/b:1", "ghcr.io/acme/a:1"], ["", ""])
     assert built.scheduled_query_id == "sq-1"
+
+
+def test_each_platform_of_an_image_is_scanned_once() -> None:
+    platforms = ["linux/amd64", " linux/arm64 ", "linux/amd64", None]
+    built = config.build_input(_context([{"image": "app:1", "platform": platform} for platform in platforms]))
+    assert (built.images, built.platforms) == (["app:1"] * 3, ["linux/amd64", "linux/arm64", ""])
+
+
+def test_a_platform_that_is_not_text_is_named() -> None:
+    with pytest.raises(WorkflowConfigError, match="row 1 has a 'platform'"):
+        config.build_input(_context([{"image": "app:1", "platform": ["linux/amd64"]}]))
 
 
 @pytest.mark.parametrize("row", [{}, {"image": None}, {"image": ""}, {"image": "  "}, {"image": ["a"]}])

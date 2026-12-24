@@ -32,7 +32,7 @@ mypy read.
 - **This package does not know Trivy's version.** The worker builds the command, so
   Trivy is upgraded there alone.
 - **Durable names.** The workflow types `trivy_image_scan` and `trivy_image_scan_batch`,
-  the activities `scan_container_image`, `authorize_container_images`, `trivy_find_recent_scans`,
+  the activities `scan_container_image`, `authorize_container_images`, `resolve_container_images`, `trivy_find_recent_scans`,
   `trivy_record_scan`, `trivy_record_attempt` and `trivy_delete_old_records`,
   and payload fields appear in running workflows and stored
   definitions. Add; never rename. A field that an older worker must not ignore needs a
@@ -44,7 +44,13 @@ mypy read.
   match by digest alone, in every registry. An image it does not answer for is scanned.
 - **Records only save work.** A scan goes on without the database, and after one failure the rest
   of the batch does not wait for it. A record moves forward only, by when a scan completed, not
-  when it was recorded. Records are under the image's digest; an image named by tag is never skipped.
+  when it was recorded. Records are under the image's digest. A tag is skipped only by the digest the worker says it
+  stands for now.
+- **Everything goes by one platform's digest.** The worker resolves names to it, and results
+  keep the name that was asked for. A digest with a completed scan is not resolved again, so a rescan
+  from an SBOM needs no registry. A lookup that breaks is a failure, never a refusal.
+- **`platforms` is parallel to `images`,** and `failed_platforms` to `failed`: always change both, through
+  `_targets` and `_split`.
 - **`status` never decides what is skipped:** only `scanned_at` does, which a failed or refused
   attempt must not change. Attempts are ordered by the workflow's clock, scans by when they
   completed on the Trivy worker's.

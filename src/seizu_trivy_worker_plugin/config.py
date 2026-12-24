@@ -13,6 +13,7 @@ from seizu_trivy_worker_plugin import settings
 from seizu_trivy_worker_plugin.payloads import MAX_SCAN_AGE_HOURS, TrivyScanInput
 
 IMAGE_COLUMN = "image"
+PLATFORM_COLUMN = "platform"
 _MAX_TIMEOUT_MINUTES = 24 * 60
 
 
@@ -38,8 +39,8 @@ def config_fields() -> list[ActionConfigFieldDef]:
             maximum=MAX_SCAN_AGE_HOURS,
             description=(
                 "Skip an image that any workflow scanned within this many hours. Keep it a few hours below the"
-                " time between runs, such as 20 for a daily run. 0 scans every image every time. Images named"
-                " by tag are always scanned."
+                " time between runs, such as 20 for a daily run. 0 scans every image every time. An image"
+                " named by tag is skipped if the tag still stands for the image last scanned."
             ),
         ),
         ActionConfigFieldDef(
@@ -78,9 +79,9 @@ def validate_config(action_config: dict[str, Any]) -> str | None:
     )
 
 
-def _images(rows: list[dict[str, Any]]) -> list[str]:
-    """The images to scan, each once, in the order of the rows."""
-    images: dict[str, None] = {}
+def _images(rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """The images to scan and the platform of each, if given. Each pair once, in the order of the rows."""
+    images: dict[tuple[str, str], None] = {}
     for number, row in enumerate(rows, start=1):
         image = row.get(IMAGE_COLUMN)
         if not isinstance(image, str) or not image.strip():
@@ -88,7 +89,13 @@ def _images(rows: list[dict[str, Any]]) -> list[str]:
                 f"Input row {number} has no '{IMAGE_COLUMN}'. Every row must name a container image, such as"
                 " registry.example.com/app@sha256:…"
             )
-        images[image.strip()] = None
+        # Null when the graph does not know it, such as for a container whose node was not synced.
+        platform = row.get(PLATFORM_COLUMN) or ""
+        if not isinstance(platform, str):
+            raise WorkflowConfigError(
+                f"Input row {number} has a '{PLATFORM_COLUMN}' that is not text. Name one platform, such as linux/arm64"
+            )
+        images[image.strip(), platform.strip()] = None
     return list(images)
 
 
@@ -109,7 +116,8 @@ def build_input(context: WorkflowInputContext) -> TrivyScanInput:
         )
     return TrivyScanInput(
         scheduled_query_id=context.scheduled_query_id,
-        images=images,
+        images=[image for image, _ in images],
+        platforms=[platform for _, platform in images],
         activity_task_queue=settings.task_queue(),
         scan_timeout_seconds=int(timeout_minutes * 60) if timeout_minutes else settings.scan_timeout_seconds(),
         queue_wait_seconds=settings.queue_wait_seconds(),

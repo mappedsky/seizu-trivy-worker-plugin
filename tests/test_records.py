@@ -329,3 +329,27 @@ async def test_scans_recorded_before_attempts_were_are_completed_ones(tmp_path: 
     await engine.dispose()
     assert (rows[A].status, rows[B].status) == ("completed", "completed")
     assert rows[A].last_attempted_at == rows[A].scanned_at
+
+
+async def test_the_record_of_an_index_goes_once_its_platforms_image_has_one(database: AsyncEngine) -> None:
+    index = f"ghcr.io/acme/app@{B}"
+    await _attempt("refused", 2, image=index)
+    queued.clear()
+    # The name is still the index's, and the digest the image's.
+    await record_attempt(TrivyRecordAttemptInput(_completed(A, image=index), attempted_at=_ago(1)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["digest"], node["image"], node["status"]) == (A, index, "completed")
+    assert queued == [("trivy", "image_scans", [A, B])]
+
+
+async def test_a_completed_scan_is_never_taken_for_the_record_of_an_index(database: AsyncEngine) -> None:
+    await record_scan(_completed(B))
+    await record_scan(_completed(A, image=f"ghcr.io/acme/app@{B}"))
+    assert {node["digest"] for node in await IMAGE_SCANS.read(None)} == {A, B}
+
+
+async def test_a_failed_image_named_by_tag_is_recorded_if_its_digest_is_known(database: AsyncEngine) -> None:
+    result = TrivyImageScanResult(image="ghcr.io/acme/app:latest", status="failed", digest=A)
+    await record_attempt(TrivyRecordAttemptInput(result, attempted_at=_ago(1)))
+    (node,) = await IMAGE_SCANS.read(None)
+    assert (node["digest"], node["image"], node["status"]) == (A, "ghcr.io/acme/app:latest", "failed")

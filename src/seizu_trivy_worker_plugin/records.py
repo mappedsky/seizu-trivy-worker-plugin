@@ -58,7 +58,7 @@ image_scans = sa.Table(
 
 
 def _digest(image: str) -> str | None:
-    """The digest ``image`` is named by. None for a tag, which can move to another image."""
+    """The digest ``image`` is named by, which can be that of a multi-platform index. None for a tag."""
     digest = image.rpartition("@")[2]
     return digest if _DIGEST_RE.fullmatch(digest) else None
 
@@ -72,6 +72,7 @@ def _within(column: sa.Column[Any], now: datetime, seconds: int) -> sa.ColumnEle
 async def find_recent_scans(request: TrivyRecentScansInput) -> TrivyRecentScansResult:
     """Which images to skip, with their last scan's findings, and which to scan from their SBOM.
 
+    Only images named by digest have an answer. One that has was scanned, so it is one platform's.
     A digest matches in every registry. Whether an image may be scanned at all is for the
     Trivy worker to say, before its findings are used.
     """
@@ -119,10 +120,11 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
     """Record how an attempt ended, and a completed scan by when it completed: ``scanned_at``, not when this runs.
 
     One that is recorded late changes nothing that a newer one said. A failed or refused image
-    that is not named by digest is not recorded.
+    whose digest is not known is not recorded.
     """
     result = attempt.result
-    digest = result.digest or _digest(result.image)
+    named = _digest(result.image)
+    digest = result.digest or named
     if digest is None:
         return
     # The times are as the workflow set them. Not compared with this clock: every try must record the same.
@@ -158,7 +160,14 @@ async def record_attempt(attempt: TrivyRecordAttemptInput) -> None:
         changes |= replaced(is_newer_full, "full_scanned_at")
     async with database_transaction() as connection:
         await connection.execute(insertion.on_conflict_do_update(index_elements=[old.digest], set_=changes))
-        await _queue_for_graph(connection, [digest])
+        changed = [digest]
+        if named and named != digest:
+            # The digest of a multi-platform index, recorded when no platform could be chosen. The
+            # platform's image has a record of its own now.
+            changed += await connection.scalars(
+                sa.delete(image_scans).where(old.digest == named, old.scanned_at.is_(None)).returning(old.digest)
+            )
+        await _queue_for_graph(connection, changed)
 
 
 @activity.defn(name=DELETE_OLD_RECORDS_ACTIVITY)

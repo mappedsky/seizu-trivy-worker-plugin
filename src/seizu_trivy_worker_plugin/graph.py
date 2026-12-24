@@ -45,7 +45,7 @@ IMAGE_SCANS = GraphSyncDataset(
         "Where reports and SBOMs are kept",
         "Which vulnerabilities were found: cartography's trivy module loads those",
         "Why a scan failed or was refused, which the workflow's result says",
-        "Failed and refused images that are not named by digest, and earlier scans",
+        "Failed and refused images whose digest is not known, and earlier scans",
         "The workflow that scanned the image, and how long it took",
     ),
     read=_read,

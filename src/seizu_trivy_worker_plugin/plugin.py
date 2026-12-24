@@ -41,8 +41,9 @@ PLUGIN = WorkflowPlugin(
             description=(
                 "Scans the container images named by an earlier stage's rows for"
                 " vulnerabilities, with Trivy on the dedicated Trivy worker. Each row"
-                " needs an 'image'; one scanned recently is skipped. Reports go to the location configured on the"
-                " worker, where cartography's trivy module can read them."
+                " needs an 'image', and may name its 'platform'; one scanned recently is"
+                " skipped. Reports go to the location configured on the worker, where cartography's"
+                " trivy module can read them."
             ),
             input_factory=config.build_input,
             config_fields=config.config_fields,
